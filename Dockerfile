@@ -15,4 +15,6 @@ RUN pip install --no-cache-dir '.[engine]' \
 
 USER aiservice
 EXPOSE 8000
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
+# --no-access-log: uvicorn's access log includes the query string, which can
+# carry callback tokens; app.core.telemetry logs a sanitized route instead.
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1", "--no-access-log"]

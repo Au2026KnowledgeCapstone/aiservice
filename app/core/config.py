@@ -1,11 +1,12 @@
 from functools import lru_cache
-import os
 import json
+import os
+import re
 from pathlib import Path
 from typing import Literal
 
 from dotenv import dotenv_values
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class Settings(BaseModel):
@@ -15,7 +16,8 @@ class Settings(BaseModel):
     sentry_environment: str = "development"
     sentry_release: str | None = None
     sentry_traces_sample_rate: float = Field(default=0.1, ge=0, le=1)
-    # JSON array of anchored regexes. Empty keeps headers off arbitrary targets.
+    # Anchored regexes, as a JSON array (a bare or comma-separated regex also
+    # works). Empty keeps headers off arbitrary targets.
     sentry_trace_propagation_targets: list[str] = Field(default_factory=list)
 
     engine: Literal["mvp", "graph", "stub"] = "mvp"
@@ -44,6 +46,47 @@ class Settings(BaseModel):
     ai_model: str = "gpt-4o-mini"
     ai_timeout_seconds: float = Field(default=90, ge=1, le=180)
 
+    @field_validator("sentry_environment", "sentry_traces_sample_rate", mode="before")
+    @classmethod
+    def blank_means_default(cls, value, info):
+        # `KEY=` in .env yields "" rather than None, and the adjacent Sentry
+        # keys all document blank as "telemetry off / use the default". Without
+        # this, a blank sample rate fails float parsing and the service refuses
+        # to boot over an optional telemetry knob.
+        if isinstance(value, str) and not value.strip():
+            return cls.model_fields[info.field_name].get_default()
+        return value
+
+    @field_validator("sentry_trace_propagation_targets", mode="before")
+    @classmethod
+    def parse_trace_targets(cls, value):
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return []
+            try:
+                parsed = json.loads(text)
+            except json.JSONDecodeError:
+                # A bare or comma-separated regex is the obvious mistake given
+                # the documented "anchored regexes"; accept it instead of
+                # taking the service down at startup.
+                parsed = [part.strip() for part in text.split(",")]
+            value = parsed if isinstance(parsed, list) else [parsed]
+        if not isinstance(value, list):
+            return value
+        # match_regex_list() calls re.search() unguarded on every outbound
+        # request, so an uncompilable entry would be a 500 per callback delivery.
+        targets = []
+        for target in value:
+            if not isinstance(target, str) or not target.strip():
+                continue
+            try:
+                re.compile(target)
+            except re.error:
+                continue
+            targets.append(target)
+        return targets
+
 
 def _settings_from_sources(*sources: dict) -> Settings:
     values = {}
@@ -51,7 +94,10 @@ def _settings_from_sources(*sources: dict) -> Settings:
         key = name.upper()
         for scope in sources:
             if key in scope and scope[key] is not None:
-                values[name] = json.loads(scope[key]) if name == "sentry_trace_propagation_targets" and isinstance(scope[key], str) else scope[key]
+                # No per-field special cases here: keying parsing on a field
+                # name would silently stop parsing if the field were renamed.
+                # String coercion belongs to the field validators above.
+                values[name] = scope[key]
                 break
     return Settings(**values)
 

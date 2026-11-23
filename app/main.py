@@ -10,7 +10,7 @@ from sqlalchemy.orm import sessionmaker
 
 from app.core.auth import require_service_token
 from app.core.config import settings
-from app.core.telemetry import configure_telemetry, RequestTelemetryMiddleware
+from app.core.telemetry import configure_logging, configure_telemetry, RequestTelemetryMiddleware
 from app.callbacks.worker import DeliveryWorker
 from app.jobs.runner import JobRunner
 from app.jobs.store import JobConflict, job_status
@@ -24,6 +24,12 @@ from app.operations.errors import OperationError
 
 
 def create_app(config=None, sessions=None, engine_factory=build_engine, callback_client=None, start_delivery=True, provider_factory=None, operations_factory=Operations) -> FastAPI:
+    # Before anything can log: uvicorn's access logger would otherwise write
+    # every raw path *and query string* to stdout. uvicorn configures logging
+    # in Config.__init__, before it imports this module, so disabling it here
+    # is not undone. The Dockerfile also passes --no-access-log.
+    configure_logging()
+
     @asynccontextmanager
     async def lifespan(application):
         resolved = config or settings()
