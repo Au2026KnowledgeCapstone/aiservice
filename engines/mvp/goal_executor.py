@@ -35,6 +35,7 @@ from engines.mvp.planner import choose_element
 from engines.mvp.policy import origin, safe_url
 from engines.mvp.repeatability import control_identity
 from engines.mvp.vision import diagnose_visual, load_screenshots
+from engines.mvp.tracing import trace_step
 
 logger = logging.getLogger("aiservice.mvp")
 
@@ -263,6 +264,16 @@ async def execute_goal(session, page, plan, requirement, provider, sink, on_prog
                 event["video_offset_seconds"] = offset()
                 result.logs.append(event)
                 await progress()
+                trace_details = {
+                    "requirement_index": getattr(session, "requirement_index", None),
+                    "action_index": index + 1,
+                    "action_type": step.action,
+                }
+                if session.trace is not None:
+                    await session.trace.emit(
+                        "action.execute", "started", "Execute the planned browser action.",
+                        **trace_details,
+                    )
                 try:
                     target = None
                     selected = None
@@ -432,7 +443,17 @@ async def execute_goal(session, page, plan, requirement, provider, sink, on_prog
                     if event.get("navigation"):
                         event["navigation"]["page_ready"] = True
                     await objective_checks(index)
+                    if session.trace is not None:
+                        await session.trace.emit(
+                            "action.execute", "succeeded", "Planned browser action was verified.",
+                            **trace_details,
+                        )
                 except Exception as exc:
+                    if session.trace is not None:
+                        await session.trace.emit(
+                            "action.execute", "failed", "Planned browser action could not be verified.",
+                            error_type=type(exc).__name__, **trace_details,
+                        )
                     event["status"] = "inconclusive"
                     if stage == "contract_validation":
                         event["action_contract"] = {**event.get("action_contract", {}), "status": "rejected", "action_taken": False}
@@ -465,7 +486,11 @@ async def execute_goal(session, page, plan, requirement, provider, sink, on_prog
         actions = [entry for entry in result.logs if "action" in entry]
         images, skipped = load_screenshots(screenshot_bytes, observations, actions=actions) if AI_VISION_ENABLED else ([], [])
         result.logs.append({"type": "visual_inputs", "observation_ids": [image.observation_id for image in images], "skipped": skipped, "enabled": AI_VISION_ENABLED})
-        outcome, classification, assessment = await assess_goal(provider, requirement, plan, observations, actions, images=images, objective_results=objective_results)
+        async with trace_step(
+            session.trace, "requirement.assess", "Compare observed behavior with acceptance criteria.",
+            requirement_index=getattr(session, "requirement_index", None),
+        ):
+            outcome, classification, assessment = await assess_goal(provider, requirement, plan, observations, actions, images=images, objective_results=objective_results)
         stage = "network_validation"
         if any(item["critical"] for item in session.policy.denials):
             raise PolicyDenied("Critical browser request blocked during assessment")
@@ -491,6 +516,13 @@ async def execute_goal(session, page, plan, requirement, provider, sink, on_prog
     except asyncio.CancelledError:
         raise
     except Exception as exc:
+        if session.trace is not None:
+            await session.trace.emit(
+                "requirement.failure", "failed", "The requirement did not reach a verifiable result.",
+                requirement_index=getattr(session, "requirement_index", None),
+                action_index=(active_event.get("step_index", -1) + 1) if active_event else None,
+                error_type=type(exc).__name__,
+            )
         logger.warning("Browser execution could not verify the requirement", exc_info=True, extra={"event": "browser.execution_failed", "stage": stage, "step_index": active_event.get("step_index") if active_event else None})
         result.outcome = "INCONCLUSIVE"
         if isinstance(exc, PolicyDenied):

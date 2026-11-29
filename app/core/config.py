@@ -4,7 +4,8 @@ from pathlib import Path
 from typing import Literal
 
 from dotenv import dotenv_values
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+from urllib.parse import urlsplit
 
 
 class Settings(BaseModel):
@@ -26,6 +27,30 @@ class Settings(BaseModel):
     verification_enabled: bool = False
     verification_allowed_private_hosts: str = ""
     verification_browser_executable: str = ""
+    verification_auth_post_urls: str = ""
+    verification_service_origins: str = ""
+
+    @field_validator("verification_service_origins")
+    @classmethod
+    def validate_service_origins(cls, value):
+        for origin in filter(None, (item.strip() for item in value.split(","))):
+            parsed = urlsplit(origin)
+            if parsed.scheme != "https" or not parsed.hostname or parsed.username is not None or parsed.password is not None or parsed.path not in {"", "/"} or parsed.query or parsed.fragment or "*" in origin:
+                raise ValueError("Service origins must be exact HTTPS origins without credentials, paths, queries, fragments, or wildcards")
+            _ = parsed.port
+        return value
+
+
+    @field_validator("verification_auth_post_urls")
+    @classmethod
+    def validate_auth_post_urls(cls, value):
+        for endpoint in filter(None, (item.strip() for item in value.split(","))):
+            parsed = urlsplit(endpoint)
+            if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment or "*" in endpoint or not parsed.path or parsed.path == "/":
+                raise ValueError("Authentication endpoints must be exact HTTP(S) URLs with a path and no credentials, query, fragment, or wildcards")
+            if parsed.scheme != "https" and parsed.hostname not in {"localhost", "127.0.0.1", "::1"}:
+                raise ValueError("Authentication endpoints require HTTPS except on localhost")
+        return value
     callback_poll_seconds: float = Field(default=1.0, gt=0)
     callback_timeout_seconds: float = Field(default=10.0, gt=0)
     callback_lease_seconds: float = Field(default=30.0, gt=0)

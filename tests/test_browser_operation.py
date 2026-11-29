@@ -1,5 +1,7 @@
 """Opt-in real Chromium against a local synthetic login form; no outside target."""
 import os
+import json
+import logging
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs
@@ -37,12 +39,21 @@ def login_server():
 
 @pytest.mark.skipif(os.getenv('RUN_BROWSER_CAPABILITY_TEST') != '1', reason='Opt-in real browser test')
 @pytest.mark.parametrize('password,status', [('correct', 'verified'), ('wrong', 'rejected')])
-async def test_real_login_success_and_failure(login_server, password, status):
+async def test_real_login_success_and_failure(login_server, password, status, caplog):
+    caplog.set_level(logging.INFO, logger="uvicorn.error.verification")
     settings = config(verification_enabled=True, verification_allowed_private_hosts='127.0.0.1', verification_timeout_seconds=5)
     request = VerificationRequest(request_id=str(uuid4()), environment_id=str(uuid4()), revision=1, target_url=login_server,
         credentials={'email': 'demo@example.test', 'password': password, 'success_selector': '#signed-in'})
     response = await BrowserVerifier(settings).verify(request)
     assert response.status == status, response
+    events = [json.loads(row.message) for row in caplog.records if row.name == "uvicorn.error.verification"]
+    for step in ["open_login_page", "fill_username", "fill_password", "submit_login"]:
+        assert any(row["step"] == step and row["outcome"] == "succeeded" for row in events)
+    assert events[-1]["outcome"] == status
+    if status == "rejected":
+        assert any(row["step"] == "wait_for_login_success" and row["outcome"] == "failed" for row in events)
+    assert "demo@example.test" not in caplog.text
+    assert password not in caplog.text
 
 
 async def test_metadata_and_unapproved_private_targets_are_blocked():

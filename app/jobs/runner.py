@@ -10,6 +10,7 @@ from app.core.config import Settings
 from app.jobs.evidence_sink import evidence_sink
 from app.jobs.models import Job, OutboxEntry, now
 from app.jobs.store import accept_job
+from app.jobs.run_trace import RunTrace
 from app.callbacks.secrets import token_cipher
 from app.callbacks.store import execution_event
 from app.provider import MeteredProvider, finalize_costs
@@ -137,35 +138,68 @@ class JobRunner:
         return entry_id
 
     async def run(self, envelope):
+        trace = RunTrace(self, envelope.job_id)
         try:
             async with self.semaphore:
                 await self.status(envelope.job_id, "running")
+                await trace.emit("worker.started", "started", "Worker started this run.")
                 async with asyncio.timeout(self.config.job_timeout_seconds):
-                    await self.execute(envelope)
+                    await self.execute(envelope, trace)
+                await trace.emit("run.finished", "succeeded", "All selected requirements finished.")
                 await self.status(envelope.job_id, "finished")
         except asyncio.CancelledError:
+            await trace.emit("run.cancelled", "failed", "Run was cancelled.")
             await self.status(envelope.job_id, "cancelled")
             raise
         except Exception as exc:
             # Store only a type, never arbitrary engine exception text.
+            await trace.emit(
+                "run.failed", "failed", "Run stopped before all requirements finished.",
+                error_type=type(exc).__name__,
+            )
             await self.status(envelope.job_id, "failed", type(exc).__name__)
+        finally:
+            await trace.flush()
 
-    async def execute(self, envelope):
+    async def execute(self, envelope, trace=None):
         engine = None
         session = None
         try:
+            if trace is not None:
+                await trace.emit("engine.initialize", "started", "Preparing the selected test engine.")
             engine = self.engine_factory(
                 envelope.engine, provider=self.provider_factory(self.sessions, envelope.job_id),
             )
+            if trace is not None:
+                await trace.emit("engine.initialize", "succeeded", "Test engine is ready.")
+                await trace.emit("browser.prepare", "started", "Opening an isolated browser session.")
             session = await engine.prepare(
-                Target(envelope.target_url, envelope.viewport_width, envelope.viewport_height),
+                Target(envelope.target_url, envelope.viewport_width, envelope.viewport_height, trace),
                 Credentials(envelope.credentials),
             )
+            if trace is not None:
+                await trace.emit("browser.prepare", "succeeded", "Browser session is ready.")
             requirements = tuple(to_requirement_snapshot(r) for r in envelope.requirements)
+            if trace is not None:
+                await trace.emit("run.survey", "started", "Preparing the selected requirements.")
             await engine.survey(session, requirements)
+            if trace is not None:
+                await trace.emit("run.survey", "succeeded", "Requirements are ready for evaluation.")
             sink = evidence_sink(self.config, self, envelope.job_id)
-            for requirement in requirements:
+            for index, requirement in enumerate(requirements, start=1):
+                if hasattr(session, "requirement_index"):
+                    session.requirement_index = index
+                if trace is not None:
+                    await trace.emit(
+                        "requirement.started", "started", f"Starting requirement {index}.",
+                        requirement_index=index,
+                    )
                 outcome = await engine.execute(session, requirement, sink)
+                if trace is not None:
+                    await trace.emit(
+                        "requirement.finished", "succeeded", f"Requirement {index} produced a result.",
+                        requirement_index=index,
+                    )
                 await self.entry(envelope.job_id, "requirement_outcome", {
                     "run_id": envelope.run_id,
                     "requirement_id": requirement.id,
