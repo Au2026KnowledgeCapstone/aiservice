@@ -22,8 +22,8 @@ ALLOWED = {
 
 def normalize(documents):
     roles = [d.role for d in documents]
-    if not {'brd', 'srs'} <= set(roles) or len(set(roles)) != len(roles) or len({d.id for d in documents}) != len(documents):
-        raise OperationError("Provide distinct document IDs, one BRD, one SRS and optionally one design specification.", 422)
+    if 'brd' not in roles or len(set(roles)) != len(roles) or len({d.id for d in documents}) != len(documents):
+        raise OperationError("Provide distinct document IDs, one PRD, and optionally one SRS and one design specification.", 422)
     blocks, warnings, total = [], [], 0
     for document in documents:
         filename = document.filename

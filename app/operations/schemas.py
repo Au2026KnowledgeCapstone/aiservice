@@ -21,7 +21,7 @@ class DocumentInput(Strict):
 
 class ExtractionRequest(Strict):
     request_id: str = Field(min_length=1, max_length=64)
-    documents: list[DocumentInput] = Field(min_length=2, max_length=3)
+    documents: list[DocumentInput] = Field(min_length=1, max_length=3)
 
 
 class ExtractedRequirement(Strict):

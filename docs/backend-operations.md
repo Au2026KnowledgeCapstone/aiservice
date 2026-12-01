@@ -17,7 +17,7 @@ All new endpoints require `Authorization: Bearer <SERVICE_TOKEN>` and live in
 
 | Endpoint | Behavior |
 | --- | --- |
-| POST /v1/imports | Validate/normalize the required BRD/SRS plus optional design document, ask the configured provider for draft candidates, and attach original source passages |
+| POST /v1/imports | Validate/normalize the required PRD, optional SRS, and optional design document, ask the configured provider for draft candidates, and attach original source passages |
 | POST /v1/environments/verify | Check a configured login form with an isolated Chromium context and confirm its configured auth response |
 
 `GET /v1/jobs/{job_id}/evidence/{evidence_id}` was retired in the B6 object
