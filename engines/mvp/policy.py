@@ -16,6 +16,8 @@ from engines.mvp.errors import PolicyDenied
 
 _METADATA_HOSTS = {"metadata.google.internal", "169.254.169.254"}
 _METADATA_ADDRESSES = {"169.254.169.254", "169.254.170.2", "fd00:ec2::254"}
+_TBT_BACKEND_HOST = "tbt-companion-backend.onrender.com"
+_TBT_BACKEND_METHODS = {"GET", "HEAD", "OPTIONS"}
 
 
 def origin(url: str) -> str:
@@ -72,7 +74,7 @@ async def validate_address(url: str) -> None:
 
 
 class NetworkPolicy:
-    """Approves only the target's own origin. No write-allowlist, no extra origins."""
+    """Approves the target origin and limited read access to the TBT service."""
 
     def __init__(self, target_url: str):
         self.target_origin = origin(target_url)
@@ -84,7 +86,18 @@ class NetworkPolicy:
         except ValueError:
             raise PolicyDenied("Unsupported browser URL") from None
         if resolved != self.target_origin:
-            raise PolicyDenied("Origin not approved")
+            parsed = urlsplit(url)
+            host = (parsed.hostname or "").lower().rstrip(".")
+            port = parsed.port or (443 if parsed.scheme == "https" else 80)
+            tbt_backend_read = (
+                parsed.scheme == "https"
+                and port == 443
+                and host == _TBT_BACKEND_HOST
+                and method.upper() in _TBT_BACKEND_METHODS
+                and not navigation
+            )
+            if not tbt_backend_read:
+                raise PolicyDenied("Origin not approved")
         if navigation and resolved != self.target_origin:
             raise PolicyDenied("Navigation outside the target origin is blocked")
         await validate_address(url)

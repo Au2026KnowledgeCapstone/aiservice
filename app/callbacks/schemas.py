@@ -16,7 +16,7 @@ class ExecutionEvent(Wire):
     job_id: Identifier
     attempt: int = Field(default=1, ge=1)
     sequence: int = Field(gt=0)
-    type: Literal["job.running", "job.finished", "job.failed", "job.cancelled", "requirement.completed"]
+    type: Literal["job.running", "job.finished", "job.failed", "job.cancelled", "requirement.completed", "run.log"]
     occurred_at: datetime
     schema_version: Literal[1] = 1
     payload: dict

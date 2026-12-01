@@ -5,6 +5,7 @@ import socket
 from urllib.parse import urlsplit
 from app.operations.errors import OperationError
 from app.operations.schemas import VerificationResponse
+from app.operations.verification_logging import VerificationLog, blocked_reason, request_metadata
 
 
 async def target(url, config, approved=None):
@@ -32,6 +33,25 @@ async def target(url, config, approved=None):
     return origin
 
 
+async def authorize_request(request, config, approved):
+    """Allow the target origin and configured read-only service requests."""
+    parsed = urlsplit(request.url)
+    request_origin = (parsed.scheme, parsed.hostname, parsed.port or (443 if parsed.scheme == 'https' else 80))
+    if request_origin == approved or request.is_navigation_request():
+        await target(request.url, config, approved)
+        return False
+    endpoint = parsed._replace(query='', fragment='').geturl()
+    auth_endpoints = {item.strip() for item in config.verification_auth_post_urls.split(',') if item.strip()}
+    services = {urlsplit(item.strip()) for item in config.verification_service_origins.split(',') if item.strip()}
+    service_origins = {(item.scheme, item.hostname, item.port or 443) for item in services}
+    auth_allowed = request.method in {'POST', 'OPTIONS'} and endpoint in auth_endpoints
+    read_allowed = request.method in {'GET', 'HEAD', 'OPTIONS'} and request_origin in service_origins
+    if request.resource_type not in {'xhr', 'fetch'} or not (auth_allowed or read_allowed):
+        raise OperationError('Cross-origin navigation is blocked.', 422)
+    await target(request.url, config)
+    return True
+
+
 class BrowserVerifier:
     def __init__(self, config):
         self.config = config
@@ -45,19 +65,26 @@ class BrowserVerifier:
             raise OperationError("Install the engine extra and Chromium to enable verification.", 503) from None
 
     async def verify(self, request):
-        self.configured()
+        trace = VerificationLog(request)
+        trace.emit('verification.started', 'started')
+        async with trace.step('check_browser_configuration'):
+            self.configured()
         values = request.credentials
         def response(status, reason):
+            trace.emit('verification.finished', status, reason=reason)
             return VerificationResponse(request_id=request.request_id, environment_id=request.environment_id,
                 revision=request.revision, status=status, reason=reason)
         username = values.get('username') or values.get('email')
         password = values.get('password')
-        success = values.get('success_selector')
-        if not username or not password or not success:
+        if not username or not password:
+            trace.current_step = 'validate_login_configuration'
+            trace.emit('verification.step', 'failed', reason='missing_required_fields')
             return response('inconclusive', 'success_condition_missing')
         try:
-            approved = await target(request.target_url, self.config)
-        except OperationError:
+            async with trace.step('validate_target'):
+                approved = await target(request.target_url, self.config)
+        except OperationError as exc:
+            trace.network(request.target_url, 'document', 'blocked', reason=blocked_reason(exc))
             return response('inconclusive', 'target_blocked')
         from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeout
         try:
@@ -66,36 +93,71 @@ class BrowserVerifier:
                     options = {'headless': True, 'args': ['--no-proxy-server']}
                     if self.config.verification_browser_executable:
                         options['executable_path'] = self.config.verification_browser_executable
-                    browser = await playwright.chromium.launch(**options)
+                    async with trace.step('launch_browser'):
+                        browser = await playwright.chromium.launch(**options)
                     try:
-                        context = await browser.new_context(service_workers='block', accept_downloads=False)
+                        async with trace.step('create_browser_context'):
+                            context = await browser.new_context(service_workers='block', accept_downloads=False)
                         async def intercept(route):
                             try:
-                                await target(route.request.url, self.config, approved)
-                                await route.continue_()
-                            except OperationError:
+                                external_service = await authorize_request(route.request, self.config, approved)
+                                if external_service:
+                                    # Approved services must not redirect to unapproved destinations.
+                                    reply = await route.fetch(max_redirects=0, timeout=10000)
+                                    if 300 <= reply.status < 400:
+                                        raise OperationError('External service redirects are blocked.', 422)
+                                    trace.network(route.request.url, route.request.resource_type, 'received', http_status=reply.status, **request_metadata(route.request))
+                                    await route.fulfill(response=reply)
+                                else:
+                                    await route.continue_()
+                            except OperationError as exc:
+                                trace.network(route.request.url, route.request.resource_type, 'blocked', reason=blocked_reason(exc), **request_metadata(route.request))
+                                await route.abort()
+                            except Exception as exc:
+                                trace.network(route.request.url, route.request.resource_type, 'failed', error_type=type(exc).__name__, **request_metadata(route.request))
                                 await route.abort()
                         await context.route('**/*', intercept)
                         async def deny_socket(websocket):
+                            trace.network(websocket.url, 'websocket', 'blocked', reason='websocket_disabled')
                             await websocket.close()
                         await context.route_web_socket('**/*', deny_socket)
                         page = await context.new_page()
+                        def response_event(reply):
+                            if reply.request.resource_type in {'document', 'xhr', 'fetch'}:
+                                trace.network(reply.url, reply.request.resource_type, 'failed' if reply.status >= 400 else 'received', http_status=reply.status, **request_metadata(reply.request))
+                        page.on('response', response_event)
                         page.set_default_timeout(min(10000, self.config.verification_timeout_seconds * 1000))
-                        await page.goto(request.target_url, wait_until='domcontentloaded')
-                        proof = page.locator(success).first
-                        # A selector already visible before login is not authentication proof.
-                        if await proof.is_visible():
-                            return response('inconclusive', 'success_condition_missing')
-                        await page.locator(values.get('username_selector', 'input[type="email"], input[name="username"]')).first.fill(username)
-                        await page.locator(values.get('password_selector', 'input[type="password"]')).first.fill(password)
-                        await page.locator(values.get('submit_selector', 'button[type="submit"], input[type="submit"]')).first.click()
-                        await proof.wait_for(state='visible')
-                        await target(page.url, self.config, approved)
+                        async with trace.step('open_login_page'):
+                            await page.goto(request.target_url, wait_until='domcontentloaded')
+                        async with trace.step('fill_username'):
+                            await page.locator(values.get('username_selector', 'input[type="email"], input[name="username"]')).first.fill(username)
+                        async with trace.step('fill_password'):
+                            await page.locator(values.get('password_selector', 'input[type="password"]')).first.fill(password)
+                        auth_endpoints = {item.strip() for item in self.config.verification_auth_post_urls.split(',') if item.strip()}
+                        def is_approved_auth_response(reply):
+                            parsed = urlsplit(reply.url)
+                            endpoint = parsed._replace(query='', fragment='').geturl()
+                            return reply.request.method.upper() == 'POST' and endpoint in auth_endpoints
+                        async with trace.step('submit_login'):
+                            async with page.expect_response(
+                                is_approved_auth_response,
+                                timeout=min(10000, self.config.verification_timeout_seconds * 1000),
+                            ) as auth_response_info:
+                                await page.locator(values.get('submit_selector', 'button[type="submit"], input[type="submit"]')).first.click()
+                        auth_response = await auth_response_info.value
+                        async with trace.step('check_auth_response'):
+                            if auth_response.status != 200:
+                                trace.emit('verification.auth_result', 'rejected', http_status=auth_response.status)
+                                return response('rejected', 'login_failed')
+                            trace.emit('verification.auth_result', 'succeeded', http_status=200)
+                        async with trace.step('validate_landing_origin'):
+                            await target(page.url, self.config, approved)
                         return response('verified', 'success_observed')
                     finally:
                         await browser.close()
         except (PlaywrightTimeout, TimeoutError):
             return response('rejected', 'login_failed')
-        except Exception:
+        except Exception as exc:
+            trace.emit('verification.browser_error', 'failed', error_type=type(exc).__name__)
             # Browser errors can contain form values or URLs; never store/log them.
             return response('inconclusive', 'browser_error')

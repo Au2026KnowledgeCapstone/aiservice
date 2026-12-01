@@ -18,7 +18,7 @@ All new endpoints require `Authorization: Bearer <SERVICE_TOKEN>` and live in
 | Endpoint | Behavior |
 | --- | --- |
 | POST /v1/imports | Validate/normalize the required BRD/SRS plus optional design document, ask the configured provider for draft candidates, and attach original source passages |
-| POST /v1/environments/verify | Check a configured login form with an isolated Chromium context and explicit observed success condition |
+| POST /v1/environments/verify | Check a configured login form with an isolated Chromium context and confirm its configured auth response |
 
 `GET /v1/jobs/{job_id}/evidence/{evidence_id}` was retired in the B6 object
 storage work: evidence now goes straight to a GCS bucket (`GCSEvidenceSink`,
@@ -95,12 +95,12 @@ VERIFICATION_BROWSER_EXECUTABLE=
 
 The request carries `request_id`, `environment_id`, `revision`, `target_url` and
 write-only `credentials`. Supported credential keys are `email` or `username`,
-`password`, mandatory `success_selector`, and optional `username_selector`,
-`password_selector`, `submit_selector`. Defaults target email/username inputs,
-a password input and a submit button. The success selector must be absent or
-hidden before submission and visible after it. Existing visible content is not
-proof of authentication. Missing proof is inconclusive; incorrect login/timeouts
-are rejected. SSO, MFA and captcha workflows are not automatically solved.
+`password`, and optional `username_selector`, `password_selector`, and
+`submit_selector`. Defaults target email/username inputs, a password input and a
+submit button. Set `VERIFICATION_AUTH_POST_URLS` to exact HTTPS auth POST
+endpoints whose HTTP 200 response proves login; it is empty by default. Incorrect
+login/timeouts are rejected. SSO, MFA and captcha workflows are not automatically
+solved.
 
 Each browser context blocks service workers, WebSockets and downloads. Network
 requests must stay on the approved origin. Private targets require an explicit
