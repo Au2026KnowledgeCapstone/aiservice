@@ -34,21 +34,20 @@ async def target(url, config, approved=None):
 
 
 async def authorize_request(request, config, approved):
-    """External authentication is opt-in; documents remain on the target origin."""
+    """Allow the target origin and configured read-only service requests."""
     parsed = urlsplit(request.url)
     request_origin = (parsed.scheme, parsed.hostname, parsed.port or (443 if parsed.scheme == 'https' else 80))
     if request_origin == approved or request.is_navigation_request():
         await target(request.url, config, approved)
         return False
     endpoint = parsed._replace(query='', fragment='').geturl()
-    allowed = {item.strip() for item in config.verification_auth_post_urls.split(',') if item.strip()}
+    auth_endpoints = {item.strip() for item in config.verification_auth_post_urls.split(',') if item.strip()}
     services = {urlsplit(item.strip()) for item in config.verification_service_origins.split(',') if item.strip()}
     service_origins = {(item.scheme, item.hostname, item.port or 443) for item in services}
-    auth_allowed = request.method in {'POST', 'OPTIONS'} and endpoint in allowed
+    auth_allowed = request.method in {'POST', 'OPTIONS'} and endpoint in auth_endpoints
     read_allowed = request.method in {'GET', 'HEAD', 'OPTIONS'} and request_origin in service_origins
     if request.resource_type not in {'xhr', 'fetch'} or not (auth_allowed or read_allowed):
         raise OperationError('Cross-origin navigation is blocked.', 422)
-    # The auth allowlist does not bypass DNS/private-network checks.
     await target(request.url, config)
     return True
 
@@ -106,7 +105,7 @@ class BrowserVerifier:
                                     # Approved services must not redirect to unapproved destinations.
                                     reply = await route.fetch(max_redirects=0, timeout=10000)
                                     if 300 <= reply.status < 400:
-                                        raise OperationError('Authentication redirects are blocked.', 422)
+                                        raise OperationError('External service redirects are blocked.', 422)
                                     trace.network(route.request.url, route.request.resource_type, 'received', http_status=reply.status, **request_metadata(route.request))
                                     await route.fulfill(response=reply)
                                 else:
@@ -135,13 +134,13 @@ class BrowserVerifier:
                         async with trace.step('fill_password'):
                             await page.locator(values.get('password_selector', 'input[type="password"]')).first.fill(password)
                         auth_endpoints = {item.strip() for item in self.config.verification_auth_post_urls.split(',') if item.strip()}
-                        def is_approved_auth_request(reply):
+                        def is_approved_auth_response(reply):
                             parsed = urlsplit(reply.url)
                             endpoint = parsed._replace(query='', fragment='').geturl()
                             return reply.request.method.upper() == 'POST' and endpoint in auth_endpoints
                         async with trace.step('submit_login'):
                             async with page.expect_response(
-                                is_approved_auth_request,
+                                is_approved_auth_response,
                                 timeout=min(10000, self.config.verification_timeout_seconds * 1000),
                             ) as auth_response_info:
                                 await page.locator(values.get('submit_selector', 'button[type="submit"], input[type="submit"]')).first.click()
@@ -150,12 +149,6 @@ class BrowserVerifier:
                             if auth_response.status != 200:
                                 trace.emit('verification.auth_result', 'rejected', http_status=auth_response.status)
                                 return response('rejected', 'login_failed')
-                            parsed_auth_url = urlsplit(auth_response.url)
-                            if parsed_auth_url.hostname == 'identitytoolkit.googleapis.com' and parsed_auth_url.path.endswith('/accounts:signInWithPassword'):
-                                auth_payload = await auth_response.json()
-                                if not isinstance(auth_payload, dict) or not auth_payload.get('idToken') or not auth_payload.get('localId'):
-                                    trace.emit('verification.auth_result', 'failed', reason='missing_auth_proof')
-                                    return response('rejected', 'login_failed')
                             trace.emit('verification.auth_result', 'succeeded', http_status=200)
                         async with trace.step('validate_landing_origin'):
                             await target(page.url, self.config, approved)

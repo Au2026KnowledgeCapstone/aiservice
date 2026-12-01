@@ -221,10 +221,9 @@ Properties worth knowing before changing anything in `engines/mvp/`:
   `allow_writes=False` — it never proposes a form submission or any
   business-data mutation. Criteria that inherently require a write come back
   inconclusive for that part.
-- **Policy allows the target origin and three fixed Firebase auth endpoints**:
-  email/password sign-in, account lookup, and token refresh (POST/OPTIONS only).
-  Other external origins/paths, plus metadata/link-local/RFC1918 destinations,
-  remain blocked (loopback is the one exception, for local dev/test).
+- **Policy allows the target origin and read-only requests to the configured
+  TBT service origin.** Other external origins, plus metadata/link-local/RFC1918
+  destinations, remain blocked (loopback is the one exception, for local dev/test).
   Every request is re-checked twice: once via `context.route()` and again via
   the CDP `Fetch` domain, because `route()` alone only sees the first request
   of a redirect chain — confirmed directly, not assumed.

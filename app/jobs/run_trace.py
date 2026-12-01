@@ -37,7 +37,7 @@ class RunTrace:
 
     async def emit(self, step: str, status: str, message: str, **details) -> None:
         network_key = (details.get("host", ""), details.get("endpoint", ""), details.get("http_status"))
-        if step.startswith(("browser.network", "auth.firebase")):
+        if step.startswith("browser.network"):
             if network_key in self._seen_network:
                 return
             self._seen_network.add(network_key)

@@ -2,10 +2,10 @@ from functools import lru_cache
 import os
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit
 
 from dotenv import dotenv_values
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from urllib.parse import urlsplit
 
 
 class Settings(BaseModel):
@@ -51,6 +51,7 @@ class Settings(BaseModel):
             if parsed.scheme != "https" and parsed.hostname not in {"localhost", "127.0.0.1", "::1"}:
                 raise ValueError("Authentication endpoints require HTTPS except on localhost")
         return value
+
     callback_poll_seconds: float = Field(default=1.0, gt=0)
     callback_timeout_seconds: float = Field(default=10.0, gt=0)
     callback_lease_seconds: float = Field(default=30.0, gt=0)

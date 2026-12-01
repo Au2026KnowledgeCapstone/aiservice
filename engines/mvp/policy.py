@@ -16,12 +16,6 @@ from engines.mvp.errors import PolicyDenied
 
 _METADATA_HOSTS = {"metadata.google.internal", "169.254.169.254"}
 _METADATA_ADDRESSES = {"169.254.169.254", "169.254.170.2", "fd00:ec2::254"}
-_FIREBASE_AUTH_ENDPOINTS = {
-    ("identitytoolkit.googleapis.com", "/v1/accounts:signInWithPassword"),
-    ("identitytoolkit.googleapis.com", "/v1/accounts:lookup"),
-    ("securetoken.googleapis.com", "/v1/token"),
-}
-_FIREBASE_AUTH_METHODS = {"POST", "OPTIONS"}
 _TBT_BACKEND_HOST = "tbt-companion-backend.onrender.com"
 _TBT_BACKEND_METHODS = {"GET", "HEAD", "OPTIONS"}
 
@@ -80,7 +74,7 @@ async def validate_address(url: str) -> None:
 
 
 class NetworkPolicy:
-    """Approves the target origin plus fixed Firebase auth endpoints."""
+    """Approves the target origin and limited read access to the TBT service."""
 
     def __init__(self, target_url: str):
         self.target_origin = origin(target_url)
@@ -95,14 +89,6 @@ class NetworkPolicy:
             parsed = urlsplit(url)
             host = (parsed.hostname or "").lower().rstrip(".")
             port = parsed.port or (443 if parsed.scheme == "https" else 80)
-            endpoint = (host, parsed.path)
-            firebase_auth = (
-                parsed.scheme == "https"
-                and port == 443
-                and endpoint in _FIREBASE_AUTH_ENDPOINTS
-                and method.upper() in _FIREBASE_AUTH_METHODS
-                and not navigation
-            )
             tbt_backend_read = (
                 parsed.scheme == "https"
                 and port == 443
@@ -110,7 +96,7 @@ class NetworkPolicy:
                 and method.upper() in _TBT_BACKEND_METHODS
                 and not navigation
             )
-            if not (firebase_auth or tbt_backend_read):
+            if not tbt_backend_read:
                 raise PolicyDenied("Origin not approved")
         if navigation and resolved != self.target_origin:
             raise PolicyDenied("Navigation outside the target origin is blocked")

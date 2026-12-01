@@ -62,7 +62,8 @@ def test_network_logs_only_hostname_and_bounds_duplicates(caplog):
 
 async def test_missing_configuration_has_explicit_failure_and_final_result(caplog):
     caplog.set_level(logging.INFO, logger='uvicorn.error.verification')
-    result = await BrowserVerifier(config(verification_enabled=True)).verify(request())
+    incomplete = request().model_copy(update={'credentials': {}})
+    result = await BrowserVerifier(config(verification_enabled=True)).verify(incomplete)
     assert result.status == 'inconclusive'
     messages = records(caplog)
     assert any(item['step'] == 'validate_login_configuration' and item['outcome'] == 'failed' for item in messages)
@@ -74,7 +75,5 @@ async def test_missing_configuration_has_explicit_failure_and_final_result(caplo
 def test_request_metadata_strips_secrets_and_unknown_paths():
     from types import SimpleNamespace
     from app.operations.verification_logging import request_metadata
-    known = SimpleNamespace(method='POST', url='https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=private')
-    assert request_metadata(known) == {'method': 'POST', 'path': '/v1/accounts:lookup'}
-    unknown = SimpleNamespace(method='POST', url='https://identitytoolkit.googleapis.com/private-person?token=secret')
-    assert request_metadata(unknown)['path'] == '[redacted]'
+    request = SimpleNamespace(method='POST', url='https://auth.example/private-person?token=secret')
+    assert request_metadata(request) == {'method': 'POST'}

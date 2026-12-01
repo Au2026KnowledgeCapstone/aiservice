@@ -170,7 +170,6 @@ class MvpSession:
         page = await context.new_page()
         page.on("dialog", lambda dialog: asyncio.ensure_future(dialog.dismiss()))
         await _attach_cdp_policy(context, page, self.policy, self.trace)
-        _record_firebase_responses(page, self.trace)
         return context, page
 
     async def open_landing(self, page) -> None:
@@ -327,7 +326,6 @@ async def open_session(target: Target, credentials: Credentials) -> MvpSession:
                     await context.route_web_socket("**/*", lambda ws: ws.close())
                     page = await context.new_page()
                     await _attach_cdp_policy(context, page, policy, target.trace)
-                    _record_firebase_responses(page, target.trace)
                     async with trace_step(target.trace, "browser.open_target", "Open the configured application page."):
                         await policy.check(target.url, "GET", True)
                         await page.goto(target.url, wait_until="domcontentloaded")
@@ -343,18 +341,3 @@ async def open_session(target: Target, credentials: Credentials) -> MvpSession:
             await playwright.stop()
             raise
     return MvpSession(playwright, browser, policy, redactor, target, state=state)
-
-
-def _record_firebase_responses(page, trace):
-    if trace is None:
-        return
-
-    def record(response):
-        parsed = urlsplit(response.url)
-        if parsed.hostname in {"identitytoolkit.googleapis.com", "securetoken.googleapis.com"}:
-            trace.schedule(
-                "auth.firebase_response", "info", "Firebase authentication endpoint responded.",
-                host=parsed.hostname, endpoint=parsed.path, http_status=response.status,
-            )
-
-    page.on("response", record)

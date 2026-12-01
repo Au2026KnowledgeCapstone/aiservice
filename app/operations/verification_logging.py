@@ -52,7 +52,7 @@ class VerificationLog:
 def blocked_reason(error):
     reasons = {
         'Cross-origin navigation is blocked.': 'cross_origin',
-        'Authentication redirects are blocked.': 'auth_redirect',
+        'External service redirects are blocked.': 'service_redirect',
         'Metadata endpoints are blocked.': 'metadata_endpoint',
         'Metadata/link-local target is blocked.': 'metadata_endpoint',
         'Private or reserved network target is blocked.': 'private_network',
@@ -62,12 +62,5 @@ def blocked_reason(error):
 
 
 def request_metadata(request):
-    """Only fixed provider operation paths are safe to print; no arbitrary URL paths."""
-    paths = {'/v1/accounts:signInWithPassword', '/v1/accounts:lookup',
-             '/v1/accounts:signInWithIdp', '/v1/accounts:update', '/v1/token'}
-    try:
-        parsed = urlsplit(request.url)
-        path = parsed.path if parsed.hostname in {'identitytoolkit.googleapis.com', 'securetoken.googleapis.com'} and parsed.path in paths else '[redacted]'
-    except ValueError:
-        path = '[redacted]'
-    return {'method': request.method, 'path': path}
+    """Record the method only; never log arbitrary URLs, paths, or query strings."""
+    return {'method': request.method}
