@@ -17,7 +17,7 @@ All new endpoints require `Authorization: Bearer <SERVICE_TOKEN>` and live in
 
 | Endpoint | Behavior |
 | --- | --- |
-| POST /v1/imports | Validate/normalize the required BRD/SRS plus optional design document, ask the configured provider for draft candidates, and attach original source passages |
+| POST /v1/imports | Validate/normalize the required PRD, optional SRS, and optional design document, ask the configured provider for draft candidates, and attach original source passages |
 | POST /v1/environments/verify | Check a configured login form with an isolated Chromium context and confirm its configured auth response |
 
 `GET /v1/jobs/{job_id}/evidence/{evidence_id}` was retired in the B6 object
@@ -97,15 +97,16 @@ The request carries `request_id`, `environment_id`, `revision`, `target_url` and
 write-only `credentials`. Supported credential keys are `email` or `username`,
 `password`, and optional `username_selector`, `password_selector`, and
 `submit_selector`. Defaults target email/username inputs, a password input and a
-submit button. Set `VERIFICATION_AUTH_POST_URLS` to exact HTTPS auth POST
-endpoints whose HTTP 200 response proves login; it is empty by default. Incorrect
-login/timeouts are rejected. SSO, MFA and captcha workflows are not automatically
-solved.
+submit button. Login is confirmed by an observed HTTP POST response after the
+submit action; HTTP 200 succeeds and other statuses are rejected. Cross-origin
+subrequests can reach public HTTP(S) endpoints; top-level navigation stays on the
+target origin, and private, link-local and metadata destinations remain blocked.
+SSO, MFA and captcha workflows are not automatically solved.
 
-Each browser context blocks service workers, WebSockets and downloads. Network
-requests must stay on the approved origin. Private targets require an explicit
-host allowlist; metadata/link-local targets remain blocked. The environment's
-credentials never go into an operation row, result, log, or model prompt.
+Each browser context blocks service workers, WebSockets and downloads. Private
+targets require an explicit host allowlist; metadata/link-local targets remain
+blocked. The environment's credentials never go into an operation row, result,
+log, or model prompt.
 `VERIFICATION_BROWSER_EXECUTABLE` can point at compatible system Chrome/Chromium;
 otherwise use Playwright's Chromium. Run a single API worker; operations and
 A1 execution share the process's concurrency semaphore.

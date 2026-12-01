@@ -34,20 +34,15 @@ async def target(url, config, approved=None):
 
 
 async def authorize_request(request, config, approved):
-    """Allow the target origin and configured read-only service requests."""
+    """Allow public cross-origin subrequests while keeping navigation on target."""
     parsed = urlsplit(request.url)
     request_origin = (parsed.scheme, parsed.hostname, parsed.port or (443 if parsed.scheme == 'https' else 80))
-    if request_origin == approved or request.is_navigation_request():
+    if request_origin == approved:
         await target(request.url, config, approved)
         return False
-    endpoint = parsed._replace(query='', fragment='').geturl()
-    auth_endpoints = {item.strip() for item in config.verification_auth_post_urls.split(',') if item.strip()}
-    services = {urlsplit(item.strip()) for item in config.verification_service_origins.split(',') if item.strip()}
-    service_origins = {(item.scheme, item.hostname, item.port or 443) for item in services}
-    auth_allowed = request.method in {'POST', 'OPTIONS'} and endpoint in auth_endpoints
-    read_allowed = request.method in {'GET', 'HEAD', 'OPTIONS'} and request_origin in service_origins
-    if request.resource_type not in {'xhr', 'fetch'} or not (auth_allowed or read_allowed):
-        raise OperationError('Cross-origin navigation is blocked.', 422)
+    if request.is_navigation_request():
+        await target(request.url, config, approved)
+        return False
     await target(request.url, config)
     return True
 
@@ -100,16 +95,8 @@ class BrowserVerifier:
                             context = await browser.new_context(service_workers='block', accept_downloads=False)
                         async def intercept(route):
                             try:
-                                external_service = await authorize_request(route.request, self.config, approved)
-                                if external_service:
-                                    # Approved services must not redirect to unapproved destinations.
-                                    reply = await route.fetch(max_redirects=0, timeout=10000)
-                                    if 300 <= reply.status < 400:
-                                        raise OperationError('External service redirects are blocked.', 422)
-                                    trace.network(route.request.url, route.request.resource_type, 'received', http_status=reply.status, **request_metadata(route.request))
-                                    await route.fulfill(response=reply)
-                                else:
-                                    await route.continue_()
+                                await authorize_request(route.request, self.config, approved)
+                                await route.continue_()
                             except OperationError as exc:
                                 trace.network(route.request.url, route.request.resource_type, 'blocked', reason=blocked_reason(exc), **request_metadata(route.request))
                                 await route.abort()
@@ -133,14 +120,11 @@ class BrowserVerifier:
                             await page.locator(values.get('username_selector', 'input[type="email"], input[name="username"]')).first.fill(username)
                         async with trace.step('fill_password'):
                             await page.locator(values.get('password_selector', 'input[type="password"]')).first.fill(password)
-                        auth_endpoints = {item.strip() for item in self.config.verification_auth_post_urls.split(',') if item.strip()}
-                        def is_approved_auth_response(reply):
-                            parsed = urlsplit(reply.url)
-                            endpoint = parsed._replace(query='', fragment='').geturl()
-                            return reply.request.method.upper() == 'POST' and endpoint in auth_endpoints
+                        def is_login_response(reply):
+                            return reply.request.method.upper() == 'POST'
                         async with trace.step('submit_login'):
                             async with page.expect_response(
-                                is_approved_auth_response,
+                                is_login_response,
                                 timeout=min(10000, self.config.verification_timeout_seconds * 1000),
                             ) as auth_response_info:
                                 await page.locator(values.get('submit_selector', 'button[type="submit"], input[type="submit"]')).first.click()
