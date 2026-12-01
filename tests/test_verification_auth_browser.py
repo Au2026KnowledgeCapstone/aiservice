@@ -12,8 +12,8 @@ from tests.test_intake import config
 
 
 @pytest.mark.skipif(os.getenv("RUN_BROWSER_CAPABILITY_TEST") != "1", reason="Opt-in real browser test")
-@pytest.mark.parametrize("allow,redirect,status", [(False, False, "rejected"), (True, False, "verified"), (True, True, "rejected")])
-async def test_login_uses_explicit_observed_auth_response(allow, redirect, status):
+@pytest.mark.parametrize("redirect,status", [(False, "verified"), (True, "rejected")])
+async def test_login_uses_observed_post_response(redirect, status):
     class Auth(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -54,7 +54,6 @@ async def test_login_uses_explicit_observed_auth_response(allow, redirect, statu
             verification_enabled=True,
             verification_allowed_private_hosts="127.0.0.1",
             verification_timeout_seconds=3,
-            verification_auth_post_urls=auth_url if allow else "",
         )
         request = VerificationRequest(
             request_id=str(uuid4()), environment_id=str(uuid4()), revision=1,

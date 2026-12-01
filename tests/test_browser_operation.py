@@ -43,8 +43,7 @@ def login_server():
 @pytest.mark.parametrize('password,status', [('correct', 'verified'), ('wrong', 'rejected')])
 async def test_real_login_success_and_failure(login_server, password, status, caplog):
     caplog.set_level(logging.INFO, logger="uvicorn.error.verification")
-    settings = config(verification_enabled=True, verification_allowed_private_hosts='127.0.0.1', verification_timeout_seconds=5,
-        verification_auth_post_urls=login_server + '/login')
+    settings = config(verification_enabled=True, verification_allowed_private_hosts='127.0.0.1', verification_timeout_seconds=5)
     request = VerificationRequest(request_id=str(uuid4()), environment_id=str(uuid4()), revision=1, target_url=login_server,
         credentials={'email': 'demo@example.test', 'password': password, 'success_selector': '#signed-in'})
     response = await BrowserVerifier(settings).verify(request)

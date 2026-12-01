@@ -2,16 +2,11 @@ import asyncio
 from types import SimpleNamespace
 
 import pytest
-from pydantic import ValidationError
-
-from app.core.config import Settings
 from app.operations.errors import OperationError
 from app.operations.verification import authorize_request
 from tests.test_intake import config
 
-
 TARGET = ("https", "app.example", 443)
-AUTH = "https://auth.example.com/v1/login"
 
 
 def request(url, method="POST", resource="fetch", navigation=False):
@@ -26,47 +21,34 @@ async def public_dns(monkeypatch):
     monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", resolve)
 
 
-async def test_configured_auth_response_endpoint_is_allowed(public_dns):
-    cfg = config(verification_auth_post_urls=AUTH)
-    assert await authorize_request(request(AUTH + "?key=synthetic"), cfg, TARGET)
-    with pytest.raises(OperationError):
-        await authorize_request(request("https://auth.example.com/v1/delete"), cfg, TARGET)
-
-
-@pytest.mark.parametrize("url,method,resource,navigation", [
-    (AUTH, "GET", "fetch", False),
-    (AUTH, "POST", "document", True),
-    (AUTH, "POST", "script", False),
-    ("https://auth.example.com.evil.example/v1/login", "POST", "fetch", False),
-    ("http://auth.example.com/v1/login", "POST", "fetch", False),
-    ("https://other.example/v1/login", "POST", "fetch", False),
+@pytest.mark.parametrize("method,resource", [
+    ("GET", "fetch"), ("POST", "fetch"), ("PUT", "fetch"),
+    ("DELETE", "fetch"), ("OPTIONS", "fetch"), ("GET", "script"),
+    ("GET", "image"),
 ])
-async def test_auth_configuration_does_not_allow_other_requests(public_dns, url, method, resource, navigation):
+async def test_public_cross_origin_subrequests_are_allowed(public_dns, method, resource):
+    assert await authorize_request(request("https://api.example.com/v1/login", method, resource), config(), TARGET)
+
+
+@pytest.mark.parametrize("url", ["https://external.example/page", "http://external.example/page"])
+async def test_cross_origin_top_level_navigation_is_blocked(public_dns, url):
     with pytest.raises(OperationError):
-        await authorize_request(request(url, method, resource, navigation),
-                                config(verification_auth_post_urls=AUTH), TARGET)
+        await authorize_request(request(url, method="GET", resource="document", navigation=True), config(), TARGET)
 
 
-async def test_auth_endpoint_is_denied_by_default_and_navigation_stays_on_target(public_dns):
-    with pytest.raises(OperationError):
-        await authorize_request(request(AUTH), config(), TARGET)
-    assert not await authorize_request(request("https://app.example/dashboard", "GET", "document", True),
-                                       config(), TARGET)
+async def test_target_origin_requests_and_navigation_are_allowed(public_dns):
+    assert not await authorize_request(request("https://app.example/login"), config(), TARGET)
+    assert not await authorize_request(request("https://app.example/home", "GET", "document", True), config(), TARGET)
 
 
-async def test_auth_endpoint_still_rejects_private_dns(monkeypatch):
+async def test_external_requests_still_reject_private_dns(monkeypatch):
     async def resolve(*args, **kwargs):
         return [(2, 1, 6, "", ("127.0.0.1", 443))]
     monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", resolve)
     with pytest.raises(OperationError):
-        await authorize_request(request(AUTH), config(verification_auth_post_urls=AUTH), TARGET)
+        await authorize_request(request("https://api.example.com/v1/login"), config(), TARGET)
 
 
-@pytest.mark.parametrize("value", [
-    "https://*.example.com/login", "https://auth.example.com/", AUTH + "?secret=x",
-    AUTH + "#fragment", "https://user:password@auth.example.com/login",
-    "http://auth.example.com/login", "not-a-url",
-])
-def test_auth_endpoint_configuration_must_be_exact_and_secure(value):
-    with pytest.raises(ValidationError):
-        Settings(database_url="postgresql://test", verification_auth_post_urls=value)
+async def test_metadata_destinations_are_always_blocked():
+    with pytest.raises(OperationError):
+        await authorize_request(request("http://169.254.169.254/latest/meta-data"), config(), TARGET)
