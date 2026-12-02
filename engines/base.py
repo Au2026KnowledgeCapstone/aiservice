@@ -18,6 +18,9 @@ class Target:
     viewport_width: int
     viewport_height: int
     trace: "RunTrace | None" = None
+    application_map: dict | None = None
+    environment_id: str | None = None
+    environment_revision: int | None = None
 
 
 class RunTrace(Protocol):

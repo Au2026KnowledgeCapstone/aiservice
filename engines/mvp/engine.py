@@ -53,8 +53,17 @@ class MvpEngine(BaseEngine):
         return to_requirement_outcome(requirement, execution)
 
     async def _run(self, session: MvpSession, requirement_dict: dict, sink: EvidenceSink) -> Execution:
-        async with trace_step(session.trace, "requirement.discover", "Read the target page and its visible controls.", requirement_index=getattr(session, "requirement_index", None)):
-            application_map = await self._discover(session, requirement_dict, sink)
+        application_map = session.application_map
+        if application_map is not None and (
+            application_map.get("version") != "scoped-discovery-v3"
+            or application_map.get("target_origin") != session.policy.target_origin
+            or (session.environment_id is not None and application_map.get("environment_id") != session.environment_id)
+            or (session.environment_revision is not None and application_map.get("revision") != session.environment_revision)
+        ):
+            application_map = None
+        if application_map is None:
+            async with trace_step(session.trace, "requirement.discover", "Read the target page and its visible controls.", requirement_index=getattr(session, "requirement_index", None)):
+                application_map = await self._discover(session, requirement_dict, sink)
         context, page = await session.open_context()
         try:
             await session.open_landing(page)

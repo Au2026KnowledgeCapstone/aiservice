@@ -145,6 +145,9 @@ class MvpSession:
         self.trace = target.trace
         self.requirement_index = 1
         self.target_url = target.url
+        self.application_map = target.application_map
+        self.environment_id = target.environment_id
+        self.environment_revision = target.environment_revision
         self.viewport = {"width": target.viewport_width, "height": target.viewport_height}
         self.configuration = EngineConfiguration()
         self.state = state

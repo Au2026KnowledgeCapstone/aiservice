@@ -93,7 +93,7 @@ class OpenAITransport:
         visit(normalized)
         return normalized
 
-    async def request(self, *, operation, system, user, schema, images=()):
+    async def request(self, *, operation, system, user, schema, images=(), max_output_tokens=None):
         schema_name = re.sub(r"[^a-zA-Z0-9_-]", "_", operation)[:64] or "structured_output"
         body = {
             "model": self.model,
@@ -107,6 +107,8 @@ class OpenAITransport:
             },
             "store": False,
         }
+        if max_output_tokens is not None:
+            body["max_tokens"] = max_output_tokens
         try:
             async with httpx.AsyncClient(
                 timeout=self.timeout, transport=self.transport,
