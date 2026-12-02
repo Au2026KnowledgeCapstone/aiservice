@@ -24,6 +24,7 @@ class Settings(BaseModel):
     extraction_timeout_seconds: float = Field(default=80, ge=1, le=120)
     verification_timeout_seconds: float = Field(default=30, ge=1, le=60)
     verification_enabled: bool = False
+    discovery_enabled: bool = False
     verification_allowed_private_hosts: str = ""
     verification_browser_executable: str = ""
     callback_poll_seconds: float = Field(default=1.0, gt=0)

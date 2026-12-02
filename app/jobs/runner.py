@@ -174,7 +174,10 @@ class JobRunner:
                 await trace.emit("engine.initialize", "succeeded", "Test engine is ready.")
                 await trace.emit("browser.prepare", "started", "Opening an isolated browser session.")
             session = await engine.prepare(
-                Target(envelope.target_url, envelope.viewport_width, envelope.viewport_height, trace),
+                Target(
+                    envelope.target_url, envelope.viewport_width, envelope.viewport_height, trace,
+                    envelope.application_map, envelope.environment_id, envelope.environment_revision,
+                ),
                 Credentials(envelope.credentials),
             )
             if trace is not None:

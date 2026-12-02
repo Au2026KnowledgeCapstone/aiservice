@@ -299,3 +299,27 @@ extensions beyond A1. See [backend operations](docs/backend-operations.md)
 for configuration, idempotency, private-network policy and opt-in browser tests.
 The A1 stub engine remains unchanged; a configured login verifier is separate
 from the future business-flow engine.
+
+## Application discovery
+
+Set `DISCOVERY_ENABLED=true`, apply migrations, and send an authenticated
+`POST /v1/discoveries` request with an ID, environment ID/revision, target URL,
+and optional test credentials. The endpoint returns `202` with a discovery ID.
+Poll `GET /v1/discoveries/{id}` for the current step, discovered state/action
+counts, model usage, and—when finished—the versioned application map and
+masked screenshot evidence. `POST /v1/discoveries/{id}/cancel` stops a live
+discovery.
+
+The default limits are 80 browser clicks (including branch replay), 80 states, depth 8, 15 minutes, and
+$0.50 of priced model usage. The request can lower or raise these within the
+service caps. Discovery ranks safe controls with the configured model when its
+price is known; otherwise it uses deterministic ordering. It skips obvious
+write/submit controls, replays branches in isolated logged-in contexts, and
+marks paths it could not explore. This is a partial map, not proof of complete
+coverage or an approved test expectation.
+
+Credentials stay in worker memory and are never saved. Progress and results
+are persisted for polling, but a process interruption marks the job interrupted
+because AIS cannot safely resume without the credentials. BlindSpotBE should
+save the finished result against the environment revision and attach the map
+to subsequent `/v1/jobs` requests; AIS is not the authoritative product store.
