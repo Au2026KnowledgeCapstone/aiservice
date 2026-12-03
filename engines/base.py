@@ -17,6 +17,16 @@ class Target:
     url: str
     viewport_width: int
     viewport_height: int
+    trace: "RunTrace | None" = None
+    application_map: dict | None = None
+    environment_id: str | None = None
+    environment_revision: int | None = None
+
+
+class RunTrace(Protocol):
+    async def emit(self, step: str, status: str, message: str, **details) -> None: ...
+
+    def schedule(self, step: str, status: str, message: str, **details) -> None: ...
 
 
 @dataclass(frozen=True, repr=False)

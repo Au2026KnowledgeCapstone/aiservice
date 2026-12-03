@@ -16,8 +16,10 @@ from sentry_sdk.integrations.excepthook import ExcepthookIntegration
 from sentry_sdk.transport import Transport
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
 
 from app.core.config import Settings, _settings_from_sources
+from app.core.db import Base
 from app.core.telemetry import configure_telemetry, current_context, safe_path, scrub_event, scrub_log
 from app.main import create_app
 
@@ -176,7 +178,11 @@ def test_completion_record_is_always_written_and_correlates_other_loggers(monkey
     monkeypatch.setattr(sentry_sdk, "init", lambda **kw: original_init(**kw, transport=MemoryTransport))
     config = Settings(database_url="sqlite://", engine="stub", sentry_dsn="https://public@localhost/1",
                       sentry_traces_sample_rate=0)
-    engine = create_engine("sqlite://")
+    # check_same_thread/StaticPool: startup's discovery-recovery query runs via
+    # asyncio.to_thread, and a bare in-memory sqlite engine otherwise hands
+    # that thread a brand-new, schema-less database.
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(engine)
     app = create_app(config, sessionmaker(bind=engine), start_delivery=False)
     seen = {}
 
@@ -225,7 +231,11 @@ def test_real_service_continues_trace_and_scrubs_payloads(monkeypatch):
     monkeypatch.setattr(sentry_sdk, "init", lambda **kw: original_init(**kw, transport=MemoryTransport))
     config = Settings(database_url="sqlite://", engine="stub", sentry_dsn="https://public@localhost/1",
                       sentry_traces_sample_rate=1, sentry_trace_propagation_targets=[r"^https://backend\.test/"])
-    engine = create_engine("sqlite://")
+    # check_same_thread/StaticPool: startup's discovery-recovery query runs via
+    # asyncio.to_thread, and a bare in-memory sqlite engine otherwise hands
+    # that thread a brand-new, schema-less database.
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(engine)
     app = create_app(config, sessionmaker(bind=engine), start_delivery=False)
     seen = {}
 

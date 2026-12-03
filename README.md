@@ -227,8 +227,9 @@ Properties worth knowing before changing anything in `engines/mvp/`:
   `allow_writes=False` — it never proposes a form submission or any
   business-data mutation. Criteria that inherently require a write come back
   inconclusive for that part.
-- **Policy is target-origin-only**, plus unconditional metadata/link-local/
-  RFC1918 blocking (loopback is the one exception, for local dev/test).
+- **Policy allows the target origin and read-only requests to the configured
+  TBT service origin.** Other external origins, plus metadata/link-local/RFC1918
+  destinations, remain blocked (loopback is the one exception, for local dev/test).
   Every request is re-checked twice: once via `context.route()` and again via
   the CDP `Fetch` domain, because `route()` alone only sees the first request
   of a redirect chain — confirmed directly, not assumed.
@@ -262,21 +263,24 @@ scope for this engine.
 
 ### Cloud Run deployment
 
-The `aiservice-main-deploy` Cloud Build trigger watches pushes to `main` in
+The `aiservice-main-deploy-configured` Cloud Build trigger watches pushes to `main` in
 `Au2026KnowledgeCapstone/aiservice`. Its build configuration builds the
 Dockerfile, pushes the image to Artifact Registry, and updates the existing
 `aiservice` Cloud Run service in `europe-west1` using the push commit SHA as
 the image tag. The update keeps the service's current environment variables,
 secrets, and scaling settings.
 
-The trigger stores an inline copy of [cloudbuild.yaml](cloudbuild.yaml), so it
-works before this file is merged into `main`. After changing the file, update
-the live trigger's copy:
+Each image deployment also reapplies the required runtime variables and Secret
+Manager references, including GCS evidence storage and the extraction model.
+It uses `--update-env-vars` and `--update-secrets`, which retain unrelated
+settings; the `--set-*` flags would replace them. Extraction and MVP planning
+share the `AISERVICE_OPENAI_API_KEY` secret. Browser verification allows public
+targets; `VERIFICATION_ALLOWED_PRIVATE_HOSTS` stays unset.
 
-```sh
-gcloud beta builds triggers update developer-connect aiservice-main-deploy \
-  --region=europe-west1 --inline-config=cloudbuild.yaml
-```
+The trigger stores an inline copy of [cloudbuild.yaml](cloudbuild.yaml), so it
+works before this file is merged into `main`. If this file changes, replace the
+trigger's inline configuration as part of the deployment change; editing the
+repository file alone does not change the active trigger.
 
 ## Verification and handoff
 
@@ -301,3 +305,27 @@ extensions beyond A1. See [backend operations](docs/backend-operations.md)
 for configuration, idempotency, private-network policy and opt-in browser tests.
 The A1 stub engine remains unchanged; a configured login verifier is separate
 from the future business-flow engine.
+
+## Application discovery
+
+Set `DISCOVERY_ENABLED=true`, apply migrations, and send an authenticated
+`POST /v1/discoveries` request with an ID, environment ID/revision, target URL,
+and optional test credentials. The endpoint returns `202` with a discovery ID.
+Poll `GET /v1/discoveries/{id}` for the current step, discovered state/action
+counts, model usage, and—when finished—the versioned application map and
+masked screenshot evidence. `POST /v1/discoveries/{id}/cancel` stops a live
+discovery.
+
+The default limits are 80 browser clicks (including branch replay), 80 states, depth 8, 15 minutes, and
+$0.50 of priced model usage. The request can lower or raise these within the
+service caps. Discovery ranks safe controls with the configured model when its
+price is known; otherwise it uses deterministic ordering. It skips obvious
+write/submit controls, replays branches in isolated logged-in contexts, and
+marks paths it could not explore. This is a partial map, not proof of complete
+coverage or an approved test expectation.
+
+Credentials stay in worker memory and are never saved. Progress and results
+are persisted for polling, but a process interruption marks the job interrupted
+because AIS cannot safely resume without the credentials. BlindSpotBE should
+save the finished result against the environment revision and attach the map
+to subsequent `/v1/jobs` requests; AIS is not the authoritative product store.

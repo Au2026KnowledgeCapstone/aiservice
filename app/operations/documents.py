@@ -10,7 +10,13 @@ from pathlib import PurePosixPath
 from app.operations.errors import OperationError
 
 MAX_BYTES = 10 * 1024 * 1024
-MAX_TEXT = 110_000
+# Every passage block goes to the extraction model in a single chat completion
+# (see extraction.py), so this is a prompt budget, not a storage limit:
+# ~150,000 characters is roughly 38k input tokens, comfortably inside the
+# context of the models in use. It was 110,000, which rejected an ordinary
+# 32-page PRD plus 50-page SRS pair (123,092 characters combined) even though
+# each document was individually well inside the 90,000 per-document cap.
+MAX_TEXT = 150_000
 ALLOWED = {
     '.txt': {'text/plain', 'application/octet-stream'},
     '.md': {'text/markdown', 'text/plain', 'application/octet-stream'},
@@ -22,8 +28,8 @@ ALLOWED = {
 
 def normalize(documents):
     roles = [d.role for d in documents]
-    if not {'brd', 'srs'} <= set(roles) or len(set(roles)) != len(roles) or len({d.id for d in documents}) != len(documents):
-        raise OperationError("Provide distinct document IDs, one BRD, one SRS and optionally one design specification.", 422)
+    if 'brd' not in roles or len(set(roles)) != len(roles) or len({d.id for d in documents}) != len(documents):
+        raise OperationError("Provide distinct document IDs, one PRD, and optionally one SRS and one design specification.", 422)
     blocks, warnings, total = [], [], 0
     for document in documents:
         filename = document.filename
@@ -68,6 +74,9 @@ def normalize(documents):
             if excerpt.strip():
                 blocks.append({'id': f'{document.id}:{start}', 'document_id': document.id, 'role': document.role,
                                'start': start, 'end': start + len(excerpt), 'text': excerpt})
-    if sum(len(b['text']) for b in blocks) > MAX_TEXT:
-        raise OperationError("Combined document text exceeds 110,000 characters.", 413)
+    combined = sum(len(b['text']) for b in blocks)
+    if combined > MAX_TEXT:
+        raise OperationError(
+            f"Combined document text is {combined:,} characters; the limit is {MAX_TEXT:,}. "
+            "Upload shorter documents or split the set.", 413)
     return blocks, warnings

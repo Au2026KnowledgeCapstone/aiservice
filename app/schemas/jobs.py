@@ -1,6 +1,7 @@
 from typing import Annotated, Literal
 
-from pydantic import AfterValidator, BaseModel, Field, HttpUrl, TypeAdapter
+from pydantic import AfterValidator, BaseModel, Field, HttpUrl, TypeAdapter, field_validator
+import json
 
 from engines.base import CriterionSnapshot, RequirementSnapshot
 
@@ -57,8 +58,18 @@ class JobEnvelope(BaseModel):
     viewport_height: PositiveDimension = 1080
     credentials: dict[str, str] = Field(default_factory=dict, repr=False)
     requirements: list[RequirementSpec] = Field(min_length=1)
+    application_map: dict | None = None
+    environment_id: str | None = Field(default=None, max_length=64)
+    environment_revision: int | None = Field(default=None, ge=1)
     callback_base_url: Annotated[HttpUrlString, AfterValidator(_validate_callback_prefix)]
     callback_token: NonBlank = Field(repr=False)  # job-scoped token
+
+    @field_validator("application_map")
+    @classmethod
+    def bounded_application_map(cls, value):
+        if value is not None and len(json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode()) > 512_000:
+            raise ValueError("Application map must be at most 512 KB")
+        return value
 
 
 def to_requirement_snapshot(spec: RequirementSpec) -> RequirementSnapshot:

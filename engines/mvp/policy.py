@@ -1,11 +1,9 @@
-"""Target-origin-only network policy. Every request is re-checked, not just the first.
+"""Allow public network subrequests while keeping private destinations blocked.
 
-No service_origins/write-allowlist/objective_checks here — those come from a
-BrowserConfiguration the job envelope does not carry (see the A4 handoff notes).
-Metadata, link-local and RFC1918-style private addresses are always blocked,
-with no allowlist, since the engine has no configuration channel to populate
-one. Loopback is the one carve-out: it is the engine's own container, not
-another host on the network, and dev/test fixtures need it reachable.
+Cross-origin subrequests are needed for authentication providers and other
+application dependencies. Top-level navigation remains on the configured target
+origin. Metadata, link-local, reserved, and private addresses stay blocked;
+loopback remains available for local development and test fixtures.
 """
 import asyncio
 import ipaddress
@@ -72,7 +70,7 @@ async def validate_address(url: str) -> None:
 
 
 class NetworkPolicy:
-    """Approves only the target's own origin. No write-allowlist, no extra origins."""
+    """Allows public subrequests and confines top-level navigation to the target."""
 
     def __init__(self, target_url: str):
         self.target_origin = origin(target_url)
@@ -83,8 +81,6 @@ class NetworkPolicy:
             resolved = origin(url)
         except ValueError:
             raise PolicyDenied("Unsupported browser URL") from None
-        if resolved != self.target_origin:
-            raise PolicyDenied("Origin not approved")
         if navigation and resolved != self.target_origin:
             raise PolicyDenied("Navigation outside the target origin is blocked")
         await validate_address(url)

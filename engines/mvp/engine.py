@@ -18,6 +18,7 @@ from engines.mvp.goal_executor import execute_goal
 from engines.mvp.outcome import to_requirement_outcome
 from engines.mvp.planner import generate_plan
 from engines.mvp.requirement import as_dict
+from engines.mvp.tracing import trace_step
 
 
 class MvpEngine(BaseEngine):
@@ -38,7 +39,8 @@ class MvpEngine(BaseEngine):
         assert isinstance(session, MvpSession)
         requirement_dict = as_dict(requirement)
         try:
-            execution = await self._run(session, requirement_dict, sink)
+            async with trace_step(session.trace, "requirement.evaluate", "Evaluate the selected requirement.", requirement_index=getattr(session, "requirement_index", None)):
+                execution = await self._run(session, requirement_dict, sink)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -51,15 +53,27 @@ class MvpEngine(BaseEngine):
         return to_requirement_outcome(requirement, execution)
 
     async def _run(self, session: MvpSession, requirement_dict: dict, sink: EvidenceSink) -> Execution:
-        application_map = await self._discover(session, requirement_dict, sink)
+        application_map = session.application_map
+        if application_map is not None and (
+            application_map.get("version") != "scoped-discovery-v3"
+            or application_map.get("target_origin") != session.policy.target_origin
+            or (session.environment_id is not None and application_map.get("environment_id") != session.environment_id)
+            or (session.environment_revision is not None and application_map.get("revision") != session.environment_revision)
+        ):
+            application_map = None
+        if application_map is None:
+            async with trace_step(session.trace, "requirement.discover", "Read the target page and its visible controls.", requirement_index=getattr(session, "requirement_index", None)):
+                application_map = await self._discover(session, requirement_dict, sink)
         context, page = await session.open_context()
         try:
             await session.open_landing(page)
             observation = await session.observe(page)
             if application_map is not None:
                 observation["application_map"] = application_map
-            plan = await generate_plan(self.provider, requirement_dict, observation, session.target_url)
-            return await execute_goal(session, page, plan, requirement_dict, self.provider, sink)
+            async with trace_step(session.trace, "requirement.plan", "Create a read-only browser action plan.", requirement_index=getattr(session, "requirement_index", None)):
+                plan = await generate_plan(self.provider, requirement_dict, observation, session.target_url)
+            async with trace_step(session.trace, "requirement.execute", "Execute the planned browser checks.", requirement_index=getattr(session, "requirement_index", None)):
+                return await execute_goal(session, page, plan, requirement_dict, self.provider, sink)
         finally:
             await context.close()
 

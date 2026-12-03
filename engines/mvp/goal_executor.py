@@ -24,7 +24,10 @@ from engines.mvp.action_contracts import compile_action, observed_navigation_con
 from engines.mvp.assessment import assess_goal
 from engines.mvp.checkpoints import change_kind, destination_matches, page_state, region_content, transition_reached, transition_step, wait_for_transition
 from engines.mvp.defaults import AI_VISION_ENABLED, MAX_ACTIONS, SCENARIO_TIMEOUT_SECONDS
-from engines.mvp.diagnostics import assessment_failures, explain_error, failure_point, safe_endpoint, short_failure_reason
+from engines.mvp.diagnostics import (
+    assessment_failures, explain_error, failure_point, safe_endpoint, short_failure_reason,
+    unreachable_controls, unreachable_summary,
+)
 from engines.mvp.errors import EngineError, PolicyDenied
 from engines.mvp.execution import Execution
 from engines.mvp.objective import run_check
@@ -32,6 +35,7 @@ from engines.mvp.planner import choose_element
 from engines.mvp.policy import origin, safe_url
 from engines.mvp.repeatability import control_identity
 from engines.mvp.vision import diagnose_visual, load_screenshots
+from engines.mvp.tracing import trace_step
 
 logger = logging.getLogger("aiservice.mvp")
 
@@ -260,6 +264,16 @@ async def execute_goal(session, page, plan, requirement, provider, sink, on_prog
                 event["video_offset_seconds"] = offset()
                 result.logs.append(event)
                 await progress()
+                trace_details = {
+                    "requirement_index": getattr(session, "requirement_index", None),
+                    "action_index": index + 1,
+                    "action_type": step.action,
+                }
+                if session.trace is not None:
+                    await session.trace.emit(
+                        "action.execute", "started", "Execute the planned browser action.",
+                        **trace_details,
+                    )
                 try:
                     target = None
                     selected = None
@@ -270,6 +284,9 @@ async def execute_goal(session, page, plan, requirement, provider, sink, on_prog
                         stage = "element_selection"
                         session.discovery_hint = step.target_description or step.intent
                         observation = await capture(index, "before_action")
+                        # Selection consults the same navigate gates compile_action
+                        # applies, so it needs the entry contracts before, not after.
+                        observation["form_entry_contracts"] = getattr(session, "form_entry_contracts", [])
                         saved_identity = bindings.get(str(index))
                         if saved_identity:
                             matches = [item for item in observation["controls"] if control_identity(item) == saved_identity]
@@ -292,8 +309,33 @@ async def execute_goal(session, page, plan, requirement, provider, sink, on_prog
                                 raise EngineError(detail)
                             element_id = choice.element_id
                             event["selection_method"] = choice._selection_method
-                        target = await session.resolve_element(element_id)
                         selected = next(item for item in observation["controls"] if item["element_id"] == element_id)
+                        try:
+                            target = await session.resolve_element(element_id)
+                        except EngineError:
+                            # observe() pins an ElementHandle to one DOM node, but that
+                            # handle is not used until after the selection round-trip
+                            # above — seconds of wall clock on a real provider. A
+                            # re-render inside that window replaces the node even when
+                            # the control is visually and semantically unchanged, and
+                            # the frozen handle is then detached. Re-observe once and
+                            # rebind by semantic identity, which is the same
+                            # cross-observation rebinding the saved_control branch above
+                            # already relies on. No model call and no cost; if the
+                            # control is genuinely gone or now ambiguous, this still
+                            # fails exactly as it did before.
+                            stale_identity = control_identity(selected)
+                            observation = await capture(index, "before_action")
+                            # Actionable only: discovery has already withdrawn the
+                            # redundant copies of an interchangeable control and
+                            # withdrawn every copy of a genuinely ambiguous one.
+                            matches = [item for item in observation["controls"] if item.get("actionable") and control_identity(item) == stale_identity]
+                            if len(matches) != 1:
+                                raise
+                            selected = matches[0]
+                            element_id = selected["element_id"]
+                            target = await session.resolve_element(element_id)
+                            event["rebound_after_rerender"] = True
                         event.update(element_id=element_id, target_identity=control_identity(selected), before_observation_id=observation["observation_id"])
                     if step.action == "navigate":
                         observation = await capture(index, "before_action")
@@ -315,7 +357,7 @@ async def execute_goal(session, page, plan, requirement, provider, sink, on_prog
                         event["navigation"] = {"status": "not_confirmed", "page_ready": False, "expected_url": safe_endpoint(bound.expected, session.redactor), "actual_url": safe_endpoint(page.url, session.redactor)}
                     transition_before = None
                     completion_step = step
-                    if step.action in {"navigate", "click", "fill", "select", "check", "press", "wait"} and not await session.capture_is_consistent(page, observation):
+                    if step.action in {"navigate", "click", "fill", "select", "check", "press", "wait"} and not await session.await_consistent(page, observation):
                         raise EngineError("The page changed after the before-action screenshot; no action was taken.")
                     if change_kind(step) != "none":
                         transition_before = await page_state(page)
@@ -401,7 +443,17 @@ async def execute_goal(session, page, plan, requirement, provider, sink, on_prog
                     if event.get("navigation"):
                         event["navigation"]["page_ready"] = True
                     await objective_checks(index)
+                    if session.trace is not None:
+                        await session.trace.emit(
+                            "action.execute", "succeeded", "Planned browser action was verified.",
+                            **trace_details,
+                        )
                 except Exception as exc:
+                    if session.trace is not None:
+                        await session.trace.emit(
+                            "action.execute", "failed", "Planned browser action could not be verified.",
+                            error_type=type(exc).__name__, **trace_details,
+                        )
                     event["status"] = "inconclusive"
                     if stage == "contract_validation":
                         event["action_contract"] = {**event.get("action_contract", {}), "status": "rejected", "action_taken": False}
@@ -434,7 +486,11 @@ async def execute_goal(session, page, plan, requirement, provider, sink, on_prog
         actions = [entry for entry in result.logs if "action" in entry]
         images, skipped = load_screenshots(screenshot_bytes, observations, actions=actions) if AI_VISION_ENABLED else ([], [])
         result.logs.append({"type": "visual_inputs", "observation_ids": [image.observation_id for image in images], "skipped": skipped, "enabled": AI_VISION_ENABLED})
-        outcome, classification, assessment = await assess_goal(provider, requirement, plan, observations, actions, images=images, objective_results=objective_results)
+        async with trace_step(
+            session.trace, "requirement.assess", "Compare observed behavior with acceptance criteria.",
+            requirement_index=getattr(session, "requirement_index", None),
+        ):
+            outcome, classification, assessment = await assess_goal(provider, requirement, plan, observations, actions, images=images, objective_results=objective_results)
         stage = "network_validation"
         if any(item["critical"] for item in session.policy.denials):
             raise PolicyDenied("Critical browser request blocked during assessment")
@@ -460,6 +516,13 @@ async def execute_goal(session, page, plan, requirement, provider, sink, on_prog
     except asyncio.CancelledError:
         raise
     except Exception as exc:
+        if session.trace is not None:
+            await session.trace.emit(
+                "requirement.failure", "failed", "The requirement did not reach a verifiable result.",
+                requirement_index=getattr(session, "requirement_index", None),
+                action_index=(active_event.get("step_index", -1) + 1) if active_event else None,
+                error_type=type(exc).__name__,
+            )
         logger.warning("Browser execution could not verify the requirement", exc_info=True, extra={"event": "browser.execution_failed", "stage": stage, "step_index": active_event.get("step_index") if active_event else None})
         result.outcome = "INCONCLUSIVE"
         if isinstance(exc, PolicyDenied):
@@ -513,5 +576,15 @@ async def execute_goal(session, page, plan, requirement, provider, sink, on_prog
             result.logs.append({"type": "network_errors", "requests": network})
         if session.policy.denials:
             result.logs.append({"type": "policy_denials", "requests": list(session.policy.denials)})
+        # Both the assessed and the failed path arrive here, and an inconclusive
+        # result is far more useful with the reason attached: a control the
+        # engine could see but could not identify is why a criterion went
+        # untested, and the user cannot discover that from "not tested".
+        blocked = unreachable_controls(observations, session.redactor)
+        if blocked:
+            result.logs.append({"type": "unreachable_controls", "controls": blocked})
+            note = unreachable_summary(blocked)
+            if note and result.outcome != "PASS" and note not in (result.observed_behavior or ""):
+                result.observed_behavior = f"{result.observed_behavior or ''} {note}".strip()
         await progress()
     return result

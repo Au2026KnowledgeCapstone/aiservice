@@ -20,6 +20,7 @@ from app.provider import MeteredProvider
 from app.ai_transport import OpenAITransport
 from app.operations.service import Operations
 from app.operations.schemas import ExtractionRequest, ExtractionResponse, VerificationRequest, VerificationResponse
+from app.operations.discovery import DiscoveryAccepted, DiscoveryRequest, DiscoveryStatus
 from app.operations.errors import OperationError
 
 
@@ -40,6 +41,7 @@ def create_app(config=None, sessions=None, engine_factory=build_engine, callback
             db_engine = create_engine(resolved.database_url, pool_pre_ping=True)
             factory = sessionmaker(bind=db_engine, expire_on_commit=False)
         application.state.operations = operations_factory(resolved, factory)
+        await application.state.operations.startup()
         resolved_provider_factory = provider_factory
         if resolved_provider_factory is None:
             transport = OpenAITransport(resolved) if resolved.ai_api_key else None
@@ -54,6 +56,7 @@ def create_app(config=None, sessions=None, engine_factory=build_engine, callback
         try:
             yield
         finally:
+            await application.state.operations.shutdown()
             await application.state.runner.shutdown()
             await application.state.delivery.shutdown()
             if db_engine is not None:
@@ -84,6 +87,18 @@ def create_app(config=None, sessions=None, engine_factory=build_engine, callback
     @application.post("/v1/environments/verify", response_model=VerificationResponse, dependencies=[Depends(require_service_token)])
     async def verify_login(body: VerificationRequest, request: Request):
         return await request.app.state.operations.run("verify", body)
+
+    @application.post("/v1/discoveries", status_code=status.HTTP_202_ACCEPTED, response_model=DiscoveryAccepted, dependencies=[Depends(require_service_token)])
+    async def discover_application(body: DiscoveryRequest, request: Request):
+        return await request.app.state.operations.start_discovery(body)
+
+    @application.get("/v1/discoveries/{discovery_id}", response_model=DiscoveryStatus, dependencies=[Depends(require_service_token)])
+    async def discovery_status(discovery_id: str, request: Request):
+        return await request.app.state.operations.discovery_status(discovery_id)
+
+    @application.post("/v1/discoveries/{discovery_id}/cancel", response_model=DiscoveryStatus, dependencies=[Depends(require_service_token)])
+    async def cancel_discovery(discovery_id: str, request: Request):
+        return await request.app.state.operations.cancel_discovery(discovery_id)
 
     @application.get("/health")
     @application.get("/heath", include_in_schema=False)

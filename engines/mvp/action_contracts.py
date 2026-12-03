@@ -17,6 +17,74 @@ from engines.mvp.policy import origin
 from engines.mvp.repeatability import control_identity
 from engines.mvp.urls import destination_matches
 
+# The role sets `compile_action` gates each purpose on, named so that element
+# selection can consult exactly the same rules instead of keeping a second copy.
+NAVIGATION_ROLES = frozenset({"button", "link", "menuitem", "tab"})
+ACTIVATION_ROLES = frozenset({"button", "link", "tab", "menuitem", "option", "checkbox", "radio", "switch"})
+TEXT_ENTRY_ROLES = frozenset({"textbox", "searchbox", "spinbutton"})
+TOGGLE_ROLES = frozenset({"checkbox", "radio", "switch"})
+# A label that makes a control a business action rather than a route, and the
+# labels that establish a non-link control as navigation at all.
+DESTRUCTIVE_LABEL = re.compile(r"\b(delete|remove|save|submit|pay|send|purchase)\b", re.I)
+NAVIGATIONAL_LABEL = re.compile(
+    r"\b(back|home|dashboard|return|open|view|go|next|previous|exit|logout|sign out|log out"
+    r"|message|report|reports|profile|settings|confirm selection)\b", re.I
+)
+
+
+def effective_purpose(purpose, action, role):
+    """`compile_action`'s two silent coercions of `activate`, shared so that
+    selection predicts the purpose the compiler will actually apply."""
+    if purpose == "activate" and action == "click":
+        if role in TOGGLE_ROLES:
+            return "set_checked"
+        if role in TEXT_ENTRY_ROLES:
+            return "focus"
+    return purpose
+
+
+def selectable(step, control, observation=None):
+    """Could `compile_action`'s purpose gate accept this control at all?
+
+    `compile_action` below stays the enforcer; this only stops `choose_element`
+    from offering the model a control the compiler is certain to reject — a
+    search box for a navigation step, say. It reads control-local shape only
+    (role, element, form and popup state), never step values, requirement text
+    or configured checks, so it cannot reject anything the compiler would have
+    allowed. Purposes with no control-shape rule of their own — focus, keyboard,
+    inspect, and an unresolved legacy `auto` — are deliberately unfiltered.
+    """
+    control = control or {}
+    role = control.get("role") or (control.get("locator") or {}).get("role")
+    purpose = effective_purpose(step.purpose, step.action, role)
+    if purpose == "navigate":
+        if role not in NAVIGATION_ROLES:
+            return False
+        entry = matched_entry(control, observation) if observation is not None else None
+        if is_form_entry(control) and not entry:
+            return False
+        label = control.get("name", "") or ""
+        if DESTRUCTIVE_LABEL.search(label):
+            return False
+        if not entry and role != "link" and not NAVIGATIONAL_LABEL.search(label):
+            return False
+        return not (control.get("has_form") and control.get("input_type") == "submit")
+    if purpose == "activate":
+        return role in ACTIVATION_ROLES
+    if purpose == "enter_text":
+        return role in TEXT_ENTRY_ROLES and bool(control.get("editable")) and not control.get("readonly")
+    if purpose == "select_option":
+        return control.get("element") == "select"
+    if purpose == "set_checked":
+        return role in TOGGLE_ROLES
+    if purpose == "submit":
+        return bool(control.get("has_form")) and (
+            role in TEXT_ENTRY_ROLES or (role == "button" and control.get("input_type") == "submit")
+        )
+    if purpose == "dismiss":
+        return bool(control.get("in_popup")) or control.get("expanded") == "true"
+    return True
+
 
 @dataclass
 class BoundAction:
@@ -98,10 +166,14 @@ def observed_navigation_control(step, observation, history, requirement, configu
     controls = [
         item for item in observation.get("controls", [])
         if item.get("actionable", True) and not item.get("disabled") and not item.get("blocked_by_modal")
-        and item.get("role") in {"link", "button", "menuitem", "tab"}
+        and item.get("role") in NAVIGATION_ROLES
     ]
     exact = [item for item in controls if item.get("href") and destination_matches(expected, urljoin(observation["url"], item["href"]))]
-    if len(exact) > 1:
+    if len({urljoin(observation["url"], item["href"]) for item in exact}) > 1:
+        # Only a real fork in destination is a guess. Several controls resolving
+        # to one URL (the same product linked from two carousels) are the same
+        # route rendered twice; destination_matches is a prefix match, so this
+        # has to compare the resolved URLs rather than trust that they agree.
         raise ActionContractError("Multiple observed navigation controls lead to the destination; no control was guessed.")
     if exact:
         return exact[0]
@@ -128,9 +200,9 @@ def compile_action(step, control, observation, history, requirement, configurati
             "fill": "enter_text", "select": "select_option", "check": "set_checked", "read": "inspect",
             "observe": "inspect", "screenshot": "inspect", "wait": "inspect", "press": "keyboard",
         }.get(action, "activate")
-    if purpose == "activate" and action == "click" and role in {"checkbox", "radio", "switch"}:
+    if purpose == "activate" and action == "click" and role in TOGGLE_ROLES:
         purpose = "set_checked"
-    if purpose == "activate" and action == "click" and role in {"textbox", "searchbox", "spinbutton"}:
+    if purpose == "activate" and action == "click" and role in TEXT_ENTRY_ROLES:
         purpose = "focus"
     if action in {"click", "fill", "select", "check", "press", "wait"}:
         if not control or not control.get("actionable", True) or control.get("disabled") or control.get("blocked_by_modal"):
@@ -145,12 +217,10 @@ def compile_action(step, control, observation, history, requirement, configurati
             raise ActionContractError("Opening this creation flow needs a matching observed discovery transition; no action was taken.")
         expected = entry["destination_url"] if entry else known_destination(step, control, history, requirement, configuration, target_url)
         if control:
-            if role not in {"button", "link", "menuitem", "tab"}:
+            if role not in NAVIGATION_ROLES:
                 raise ActionContractError("Navigation requires an observed navigation button or link.")
             label = control.get("name", "")
-            if re.search(r"\b(delete|remove|save|submit|pay|send|purchase)\b", label, re.I) or not entry and role != "link" and not re.search(
-                r"\b(back|home|dashboard|return|open|view|go|next|previous|exit|logout|sign out|log out|message|report|reports|profile|settings|confirm selection)\b", label, re.I
-            ):
+            if DESTRUCTIVE_LABEL.search(label) or not entry and role != "link" and not NAVIGATIONAL_LABEL.search(label):
                 raise ActionContractError("This control cannot be established as navigation; no action was taken.")
             if control.get("has_form") and control.get("input_type") == "submit":
                 raise ActionContractError("A submit button cannot be used as a navigation shortcut.")
@@ -172,7 +242,7 @@ def compile_action(step, control, observation, history, requirement, configurati
         updates = {"action": "click", "expected_change": "none"}
         post = "control_focused"
     elif purpose == "enter_text":
-        if role not in {"textbox", "searchbox", "spinbutton"} or not control.get("editable") or control.get("readonly") or step.value is None:
+        if role not in TEXT_ENTRY_ROLES or not control.get("editable") or control.get("readonly") or step.value is None:
             raise ActionContractError("Text entry requires an editable text field and a planned value.")
         updates = {"action": "fill"}
         post = "value_matches"
@@ -187,7 +257,7 @@ def compile_action(step, control, observation, history, requirement, configurati
         post = "option_matches"
         expected = options[0]
     elif purpose == "set_checked":
-        if role not in {"checkbox", "radio", "switch"}:
+        if role not in TOGGLE_ROLES:
             raise ActionContractError("A checked-state action requires an observed checkbox, radio button or switch.")
         if step.checked is None and action != "check":
             raise ActionContractError("Specify whether the toggle must be checked or unchecked before interacting.")
@@ -220,7 +290,7 @@ def compile_action(step, control, observation, history, requirement, configurati
             raise ActionContractError("Submission requires an observed field or submit button associated with a form.")
         if role == "button" and control.get("input_type") == "submit":
             updates = {"action": "click", "value": None}
-        elif role in {"textbox", "searchbox", "spinbutton"}:
+        elif role in TEXT_ENTRY_ROLES:
             updates = {"action": "press", "value": "Enter"}
         else:
             raise ActionContractError("The observed control cannot submit this form.")
@@ -246,7 +316,7 @@ def compile_action(step, control, observation, history, requirement, configurati
         else:
             raise ActionContractError("The keyboard step has no defined observable result to verify.")
     elif purpose == "activate":
-        if role not in {"button", "link", "tab", "menuitem", "option", "checkbox", "radio", "switch"}:
+        if role not in ACTIVATION_ROLES:
             raise ActionContractError("Activation requires an observed interactive control; text fields must use text entry.")
         if step.purpose != "auto" and step.expected_change in {"none", "auto"} and not any(
             check.requirement_id == requirement.get("id") and check.after_step == index for check in configuration.objective_checks
