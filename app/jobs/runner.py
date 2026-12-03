@@ -2,6 +2,8 @@
 import asyncio
 import logging
 import uuid
+import sentry_sdk
+from sentry_sdk.traces import start_span
 from dataclasses import asdict
 
 from sqlalchemy.orm import sessionmaker
@@ -138,6 +140,12 @@ class JobRunner:
         return entry_id
 
     async def run(self, envelope):
+        # Jobs outlive the intake response. Give their work a separate span and
+        # isolate error context without exporting the envelope or target URL.
+        with sentry_sdk.isolation_scope(), start_span(name="job.execute", attributes={"sentry.op": "ai.job"}):
+            await self._run(envelope)
+
+    async def _run(self, envelope):
         trace = RunTrace(self, envelope.job_id)
         try:
             async with self.semaphore:
@@ -153,6 +161,8 @@ class JobRunner:
             raise
         except Exception as exc:
             # Store only a type, never arbitrary engine exception text.
+            if self.config.sentry_dsn:
+                sentry_sdk.capture_exception(exc)
             await trace.emit(
                 "run.failed", "failed", "Run stopped before all requirements finished.",
                 error_type=type(exc).__name__,
