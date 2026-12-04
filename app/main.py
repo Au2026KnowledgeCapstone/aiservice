@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, HTTPException, Request, status
@@ -78,6 +79,12 @@ def create_app(config=None, sessions=None, engine_factory=build_engine, callback
 
     @application.exception_handler(OperationError)
     async def operation_error(request, exc):
+        if request.url.path == "/v1/imports" and exc.status == 502:
+            # Extraction errors contain only server-authored descriptions or Pydantic
+            # field locations/types. Never log the provider body or document text.
+            logging.getLogger("aiservice.extraction").warning(
+                "Import extraction failed: %s", exc.message,
+                extra={"status_code": exc.status, "error_type": "OperationError"})
         return JSONResponse(status_code=exc.status, content={"detail": exc.message})
 
     @application.post("/v1/imports", response_model=ExtractionResponse, dependencies=[Depends(require_service_token)])

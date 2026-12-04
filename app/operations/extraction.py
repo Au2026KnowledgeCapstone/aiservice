@@ -163,7 +163,8 @@ class Extractor:
         body = {'model': self.config.extraction_model,
             'messages': [{'role': 'system', 'content': INSTRUCTIONS + SHAPE},
                          {'role': 'user', 'content': json.dumps({'passages': blocks})}],
-            'response_format': {'type': 'json_object'}, 'max_completion_tokens': 12000, 'store': False}
+            'response_format': {'type': 'json_object'}, 'max_completion_tokens': 12000,
+            'temperature': 0, 'store': False}
         try:
             async with httpx.AsyncClient(timeout=self.config.extraction_timeout_seconds, transport=self.transport,
                     follow_redirects=False, trust_env=False) as client:
@@ -199,13 +200,23 @@ class Extractor:
 
     async def _pass(self, group, limit):
         async with limit:
-            try:
-                candidates, usage = await self._complete(group)
-            except OperationError:
-                # One retry absorbs a transient provider failure. A passage is never
-                # skipped on failure: silently dropping its requirements is exactly the
-                # data loss this path exists to prevent, so the whole import fails loudly.
-                candidates, usage = await self._complete(group)
+            # Validate the passage citation before accepting the response. Previously
+            # this check ran only after every provider call finished, so a single wrong
+            # passage ID failed the entire import without the normal retry.
+            allowed = {block['id'] for block in group}
+            for attempt in range(2):
+                try:
+                    candidates, usage = await self._complete(group)
+                    if any(c.passage_id not in allowed for c in candidates.requirements):
+                        raise OperationError("Extraction returned an unknown source passage; nothing was accepted.", 502)
+                    if any(not c.title.strip() or any(not criterion.strip() for criterion in c.criteria)
+                           for c in candidates.requirements):
+                        raise OperationError("Extraction returned blank requirement content.", 502)
+                    break
+                except OperationError:
+                    # Keep the all-or-nothing policy if both attempts fail.
+                    if attempt:
+                        raise
             printed = set().union(*(identifiers(block['text']) for block in group)) if group else set()
             missing = printed - set().union(*(identifiers(c.title + ' ' + c.description)
                                               for c in candidates.requirements), set())

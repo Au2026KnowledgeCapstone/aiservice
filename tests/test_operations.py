@@ -42,6 +42,7 @@ def model_response(request):
     body = json.loads(request.content)
     passage = json.loads(body['messages'][1]['content'])['passages'][0]
     assert body['store'] is False
+    assert body['temperature'] == 0
     return httpx.Response(200, json={'choices': [{'finish_reason': 'stop', 'message': {'content': json.dumps({
         'requirements': [{'title': f"Login for {passage['document_id']}", 'description': 'Display login shall sign',
                           'criteria': ['Login is visible'], 'passage_id': passage['id']}]})}}],
@@ -145,6 +146,26 @@ async def test_unknown_passage_is_rejected_without_invented_citation(database):
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url='http://test') as client:
             assert (await client.post('/v1/imports', json=payload(), headers=HEADERS)).status_code == 502
+
+
+async def test_unknown_passage_is_retried_before_failing_import(database):
+    calls = {}
+    def handler(request):
+        passage = json.loads(json.loads(request.content)['messages'][1]['content'])['passages'][0]
+        passage_id = passage['id']
+        calls[passage_id] = calls.get(passage_id, 0) + 1
+        if calls[passage_id] == 1:
+            return httpx.Response(200, json={'choices': [{'finish_reason': 'stop', 'message': {'content': json.dumps({
+                'requirements': [{'title': 'Login', 'description': 'Display login',
+                                  'criteria': ['Login is visible'], 'passage_id': 'missing'}]})}}]})
+        return model_response(request)
+    app = factory(database, handler)
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url='http://test') as client:
+            response = await client.post('/v1/imports', json=payload(), headers=HEADERS)
+    assert response.status_code == 200, response.text
+    assert len(response.json()['requirements']) == 2
+    assert sorted(calls.values()) == [2, 2]
 
 
 def test_prompt_demands_exhaustive_extraction():
