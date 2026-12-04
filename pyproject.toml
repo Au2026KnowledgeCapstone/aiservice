@@ -8,6 +8,11 @@ version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.115,<1",
+    # opentelemetry-api 1.46 made get_logger()'s parameters after the name
+    # keyword-only, but FastAPI's native telemetry still passes them
+    # positionally, so 1.46 raises TypeError on EVERY request. FastAPI declares
+    # only >=1.44, so the range must be capped here until FastAPI catches up.
+    "opentelemetry-api>=1.45.2,<1.46",
     "uvicorn>=0.34,<1",
     "sqlalchemy>=2,<3",
     "psycopg2-binary",
