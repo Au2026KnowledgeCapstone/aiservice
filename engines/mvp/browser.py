@@ -30,6 +30,7 @@ from engines.mvp.checkpoints import destination_content_ready, page_state
 from engines.mvp.contracts import EngineConfiguration
 from engines.mvp.discovery import discover
 from engines.mvp.errors import EngineError, PolicyDenied
+from engines.mvp.login import STEP_MESSAGES as LOGIN_STEP_MESSAGES, attempt_login
 from engines.mvp.policy import NetworkPolicy, origin
 from engines.mvp.redaction import Redactor
 from engines.mvp.tracing import trace_step
@@ -37,9 +38,6 @@ from engines.mvp.tracing import trace_step
 PREPARE_TIMEOUT_SECONDS = 30
 PAGE_DEFAULT_TIMEOUT_MS = 8000
 READY_TIMEOUT_MS = 10000
-DEFAULT_USERNAME_SELECTOR = 'input[type="email"], input[name="username"]'
-DEFAULT_PASSWORD_SELECTOR = 'input[type="password"]'
-DEFAULT_SUBMIT_SELECTOR = 'button[type="submit"], input[type="submit"]'
 
 READY_JS = """() => new Promise(resolve => {
   let quiet=Date.now();
@@ -91,46 +89,44 @@ async def _attach_cdp_policy(context, page, policy: NetworkPolicy, trace=None) -
     await cdp.send("Fetch.enable", {"patterns": [{"urlPattern": "*", "requestStage": "Request"}]})
 
 
-async def _login(page, credentials: Credentials, trace=None) -> bool:
-    """Returns True if a login was attempted and verified; False if no credentials were supplied."""
-    values = credentials.values
-    username = values.get("username") or values.get("email")
-    password = values.get("password")
-    if not username and not password:
-        if trace is not None:
-            await trace.emit("auth.skipped", "info", "No test login credentials were configured.")
-        return False
-    if not username or not password:
-        if trace is not None:
-            await trace.emit("auth.credentials", "failed", "Test login credentials are incomplete.", error_type="EngineError")
-        raise EngineError("Partial credentials were supplied; both a username and a password are required.")
-    def is_firebase_password_response(response):
-        parsed = urlsplit(response.url)
-        return (
-            response.request.method.upper() == "POST"
-            and parsed.scheme == "https"
-            and parsed.hostname == "identitytoolkit.googleapis.com"
-            and parsed.path == "/v1/accounts:signInWithPassword"
-        )
+def _login_step(trace):
+    """Adapt the shared login module's canonical step names onto the run trace."""
+    def step(name):
+        return trace_step(trace, name, LOGIN_STEP_MESSAGES.get(name, name))
+    return step
+
+
+async def _login(page, credentials: Credentials, policy: NetworkPolicy, trace=None) -> bool:
+    """Returns True if a login was attempted and verified; False if no credentials were supplied.
+
+    The success condition is a browser state change, not a known auth provider —
+    see engines/mvp/login.py. Nothing about the application has to be configured.
+    """
+    async def navigate(url):
+        await policy.check(url, "GET", True)
+        await page.goto(url, wait_until="domcontentloaded")
 
     async with trace_step(trace, "auth.login", "Authenticate with the configured test account."):
-        username_selector = values.get("username_selector") or DEFAULT_USERNAME_SELECTOR
-        password_selector = values.get("password_selector") or DEFAULT_PASSWORD_SELECTOR
-        submit_selector = values.get("submit_selector") or DEFAULT_SUBMIT_SELECTOR
-        async with trace_step(trace, "auth.fill_username", "Enter the configured username."):
-            await page.locator(username_selector).first.fill(username)
-        async with trace_step(trace, "auth.fill_password", "Enter the configured password."):
-            await page.locator(password_selector).first.fill(password)
-        async with trace_step(trace, "auth.submit", "Submit the test account sign-in form."):
-            async with page.expect_response(is_firebase_password_response, timeout=PAGE_DEFAULT_TIMEOUT_MS) as auth_response_info:
-                await page.locator(submit_selector).first.click()
-        auth_response = await auth_response_info.value
-        async with trace_step(trace, "auth.confirm", "Confirm the Firebase password sign-in response."):
-            if auth_response.status != 200:
-                raise EngineError("The test account authentication request was rejected.")
-            auth_payload = await auth_response.json()
-            if not isinstance(auth_payload, dict) or not auth_payload.get("idToken") or not auth_payload.get("localId"):
-                raise EngineError("The authentication response did not include a valid user token.")
+        status, reason, signals = await attempt_login(
+            page, credentials.values, step=_login_step(trace), navigate=navigate,
+        )
+        if status == "skipped":
+            if trace is not None:
+                await trace.emit("auth.skipped", "info", "No test login credentials were configured.")
+            return False
+        if status == "incomplete":
+            raise EngineError("Partial credentials were supplied; both a username and a password are required.")
+        if status == "not_found":
+            raise EngineError("No sign-in form could be found on the application.")
+        if trace is not None:
+            await trace.emit(
+                "auth.signals", "info", "Observed sign-in state change.",
+                reason=reason, **signals.as_details(),
+            )
+        if status == "rejected":
+            raise EngineError("The test account sign-in was rejected by the application.")
+        if status != "verified":
+            raise EngineError("The sign-in could not be confirmed from the resulting page state.")
     return True
 
 
@@ -332,7 +328,7 @@ async def open_session(target: Target, credentials: Credentials) -> MvpSession:
                     async with trace_step(target.trace, "browser.open_target", "Open the configured application page."):
                         await policy.check(target.url, "GET", True)
                         await page.goto(target.url, wait_until="domcontentloaded")
-                    logged_in = await _login(page, credentials, target.trace)
+                    logged_in = await _login(page, credentials, policy, target.trace)
                     if logged_in:
                         state = await context.storage_state()
                 finally:
