@@ -86,6 +86,14 @@ async def execute_goal(session, page, plan, requirement, provider, sink, on_prog
         if request.resource_type in {"document", "xhr", "fetch", "script"} and len(network) < 20:
             failure = getattr(request, "failure", "") or ""
             code = next((item for item in ("ERR_CONNECTION_REFUSED", "ERR_CONNECTION_RESET", "ERR_NAME_NOT_RESOLVED", "ERR_TIMED_OUT", "ERR_ABORTED", "ERR_BLOCKED_BY_CLIENT") if item in failure), "unavailable")
+            # A cancelled subresource is the client's own doing, never an application
+            # defect: SPA routers routinely abort in-flight link prefetches when the
+            # page settles or the context closes. Recording those made any prefetching
+            # target (every Next.js app) report a false environment failure. A document
+            # abort still counts -- a cancelled navigation is the one case the engine
+            # cannot distinguish from a page that refused to load.
+            if code == "ERR_ABORTED" and request.resource_type != "document":
+                return
             network.append({**network_context(request), "origin": safe_url(request.url), "failure": "Browser request failed", "failure_code": code})
 
     def on_console(message):

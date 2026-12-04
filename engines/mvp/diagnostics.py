@@ -107,13 +107,16 @@ def short_failure_reason(point):
         message = "The destination page stayed blank; navigation could not be verified."
     elif denials:
         message = "A required connection was blocked."
+    elif point.get("navigation", {}).get("status") == "arrived" and stage in {"browser_action", "state_transition", "page_readiness", "observation_capture"}:
+        # Ordered ahead of network_errors deliberately. Once the destination is known
+        # to have been reached, a failed background request is a bystander, not the
+        # cause, and naming it buries the stage that actually stopped the step.
+        message = "The destination was reached, but its screenshot could not be verified." if stage == "observation_capture" else "The destination was reached, but the page was not ready for verification."
     elif requests:
         request = requests[0]
         path = urlsplit(request.get("endpoint", "")).path or "/"
         path = path if len(path) <= 70 else path[:67] + "…"
         message = f"{path} returned HTTP {request['status']}." if request.get("status") else f"{path} could not be reached."
-    elif point.get("navigation", {}).get("status") == "arrived" and stage in {"browser_action", "state_transition", "page_readiness", "observation_capture"}:
-        message = "The destination was reached, but its screenshot could not be verified." if stage == "observation_capture" else "The destination was reached, but the page was not ready for verification."
     elif stage in {"contract_validation", "action_verification"}:
         message = detail.split("\n", 1)[0][:180]
     elif stage == "element_selection":
