@@ -1,7 +1,7 @@
 import asyncio
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, HTTPException, Request, status
+from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from sqlalchemy import create_engine
@@ -12,6 +12,7 @@ from app.core.auth import require_service_token
 from app.core.config import settings
 from app.callbacks.worker import DeliveryWorker
 from app.jobs.runner import JobRunner
+from app.jobs.live_view import LiveViewHub
 from app.jobs.store import JobConflict, job_status
 from app.schemas.jobs import JobEnvelope
 from engines.registry import build_engine
@@ -27,6 +28,7 @@ def create_app(config=None, sessions=None, engine_factory=build_engine, callback
     @asynccontextmanager
     async def lifespan(application):
         resolved = config or settings()
+        application.state.config = resolved
         db_engine = None
         factory = sessions
         if factory is None:
@@ -40,7 +42,8 @@ def create_app(config=None, sessions=None, engine_factory=build_engine, callback
             resolved_provider_factory = lambda provider_sessions, job_id: MeteredProvider(
                 provider_sessions, job_id, transport,
             )
-        application.state.runner = JobRunner(resolved, factory, engine_factory, resolved_provider_factory)
+        application.state.live_views = LiveViewHub()
+        application.state.runner = JobRunner(resolved, factory, engine_factory, resolved_provider_factory, application.state.live_views)
         application.state.operations.semaphore = application.state.runner.semaphore
         application.state.delivery = DeliveryWorker(resolved, factory, callback_client)
         if start_delivery:
@@ -123,6 +126,28 @@ def create_app(config=None, sessions=None, engine_factory=build_engine, callback
         if status is None:
             raise HTTPException(404, "Job not found.")
         return {"job_id": job_id, "status": status}
+
+    @application.websocket("/v1/live/{run_id}")
+    async def live_view(websocket: WebSocket, run_id: str):
+        from secrets import compare_digest
+
+        supplied = websocket.headers.get("authorization", "")
+        service_token = websocket.app.state.config.service_token
+        expected = "Bearer " + service_token
+        if not service_token or not compare_digest(supplied, expected):
+            await websocket.close(code=4401, reason="Unauthorized")
+            return
+        await websocket.accept()
+        hub = websocket.app.state.live_views
+        try:
+            async for message in hub.stream(run_id):
+                await websocket.send_json(message)
+                if message == {"type": "state", "state": "finished"}:
+                    break
+        except Exception:
+            pass
+        finally:
+            await websocket.close()
 
     return application
 

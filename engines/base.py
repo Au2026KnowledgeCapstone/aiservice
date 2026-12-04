@@ -21,6 +21,8 @@ class Target:
     application_map: dict | None = None
     environment_id: str | None = None
     environment_revision: int | None = None
+    run_id: str | None = None
+    live_views: object | None = None
 
 
 class RunTrace(Protocol):

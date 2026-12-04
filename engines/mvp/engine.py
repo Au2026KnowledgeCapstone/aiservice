@@ -75,6 +75,8 @@ class MvpEngine(BaseEngine):
             async with trace_step(session.trace, "requirement.execute", "Execute the planned browser checks.", requirement_index=getattr(session, "requirement_index", None)):
                 return await execute_goal(session, page, plan, requirement_dict, self.provider, sink)
         finally:
+            if session.live_views is not None:
+                await session.live_views.detach(session.run_id, page)
             await context.close()
 
     async def _discover(self, session: MvpSession, requirement_dict: dict, sink: EvidenceSink):
@@ -85,6 +87,8 @@ class MvpEngine(BaseEngine):
             record, _ = await explore(session, page, requirement_dict, sink)
             return planning_map(record)
         finally:
+            if session.live_views is not None:
+                await session.live_views.detach(session.run_id, page)
             await context.close()
 
     async def close(self) -> None:
