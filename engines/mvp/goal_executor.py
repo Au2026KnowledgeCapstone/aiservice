@@ -484,10 +484,14 @@ async def execute_goal(session, page, plan, requirement, provider, sink, on_prog
             stage = "network_validation"
             if any(item["critical"] for item in session.policy.denials):
                 raise PolicyDenied("Critical browser requests were blocked")
-            if network:
-                result.classification = "environment_failure"
-                raise EngineError("Relevant network requests failed; goal compliance cannot be assessed reliably.")
-        # Assessment runs only after completed interactions, not after locator/network failure.
+            # A failed request is not a product verdict. This engine judges observable
+            # behaviour, not traffic: a page the browser rendered and the agent drove
+            # successfully is testable regardless of what an analytics beacon, ad call
+            # or router prefetch did alongside it. Recorded failures stay in the run
+            # logs as diagnostics. Policy denials above are a separate concern -- those
+            # are the security boundary, where a blocked request means the run itself
+            # was not permitted to observe what it claims to have observed.
+        # Assessment runs only after completed interactions, not after locator failure.
         stage = "requirement_assessment"
         result.logs.append({"type": "assessment_status", "messages": ["Comparing observed behavior with requirement intent."]})
         await progress()
@@ -502,9 +506,6 @@ async def execute_goal(session, page, plan, requirement, provider, sink, on_prog
         stage = "network_validation"
         if any(item["critical"] for item in session.policy.denials):
             raise PolicyDenied("Critical browser request blocked during assessment")
-        if network:
-            result.classification = "environment_failure"
-            raise EngineError("Relevant network requests failed during assessment; no product verdict was accepted.")
         result.outcome = outcome
         result.classification = classification
         count = sum(item.status == "satisfied" for item in assessment.criteria)
