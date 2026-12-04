@@ -202,9 +202,56 @@ async def generate_plan(provider, requirement, observation, target_url):
         if step.action in {"click", "press"} and step.target_description and re.search(r"\bsubmit\b", step.target_description, re.I) and step.purpose != "submit":
             raise EngineError("An actual submission control must use purpose=submit and declare its data mutation before execution.")
     plan = validate_atomic_fields(plan, observation)
+    validate_outcome_coverage(plan, requirement)
     if any(s.purpose == "submit" for s in plan.steps) and not plan.may_mutate:
         raise EngineError("A submission plan must declare business-data mutation before execution.")
     return defer_unseen_regions(plan, observation)
+
+
+# A criterion that asserts a business outcome actually happened, rather than
+# describing what a page shows. These cannot be evidenced by reading alone.
+OUTCOME_CRITERION = re.compile(
+    r"\b(complete[sd]?|completing|place[sd]?|placing|submit(s|ted|ting)?|finali[sz]e[sd]?)\b"
+    r"[^.]{0,40}\b(order|purchase|checkout|transaction|booking|payment)\b"
+    r"|\b(order|purchase|checkout|transaction)\b[^.]{0,30}"
+    r"\b(completed?|completes|successful(ly)?|placed|confirmed|goes through)\b",
+    re.I,
+)
+
+
+def validate_outcome_coverage(plan, requirement):
+    """A criterion asserting a completed outcome needs a step that performs it.
+
+    The planner is not deterministic and cannot be made so — `temperature=0`
+    and a fixed seed narrow the spread but OpenAI's serving stack does not
+    promise reproducibility. Replanning one identical observation produced
+    six-, seven- and eight-step plans, and the six-step one had no submission
+    step at all: it would have browsed to the checkout page, read it, and let
+    the assessment decide whether the order "completed".
+
+    Deterministic rejection is the answer available: whatever the planner
+    returns, a plan that cannot evidence the requirement fails here, loudly and
+    identically every time, instead of producing a differently-wrong run.
+
+    A declared gap is not a failure. The instruction tells the planner to test
+    the reachable part of a composite requirement and record the rest in
+    `coverage_notes`; doing so honestly is allowed. What this rejects is the
+    silent omission.
+    """
+    demanded = [
+        criterion for criterion in requirement.get("acceptance_criteria") or []
+        if OUTCOME_CRITERION.search(criterion or "")
+    ]
+    if not demanded:
+        return
+    if any(step.purpose == "submit" for step in plan.steps):
+        return
+    if plan.coverage_notes or plan.preconditions or plan.testability != "automatable":
+        return
+    raise EngineError(
+        "The plan has no step that performs the outcome an acceptance criterion requires, "
+        "and does not record it as uncovered. No browser interaction was started."
+    )
 
 
 def _field_step_fault(step, mapped, observed_controls):
