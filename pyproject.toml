@@ -13,7 +13,7 @@ dependencies = [
     # positionally, so 1.46 raises TypeError on EVERY request. FastAPI declares
     # only >=1.44, so the range must be capped here until FastAPI catches up.
     "opentelemetry-api>=1.45.2,<1.46",
-    "uvicorn>=0.34,<1",
+    "uvicorn[standard]>=0.34,<1",
     "sqlalchemy>=2,<3",
     "psycopg2-binary",
     "alembic",
