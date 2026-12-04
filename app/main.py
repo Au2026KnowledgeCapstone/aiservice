@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, status
@@ -10,6 +11,7 @@ from sqlalchemy.orm import sessionmaker
 
 from app.core.auth import require_service_token
 from app.core.config import settings
+from app.core.telemetry import configure_logging, configure_telemetry, RequestTelemetryMiddleware
 from app.callbacks.worker import DeliveryWorker
 from app.jobs.runner import JobRunner
 from app.jobs.live_view import LiveViewHub
@@ -25,10 +27,17 @@ from app.operations.errors import OperationError
 
 
 def create_app(config=None, sessions=None, engine_factory=build_engine, callback_client=None, start_delivery=True, provider_factory=None, operations_factory=Operations) -> FastAPI:
+    # Before anything can log: uvicorn's access logger would otherwise write
+    # every raw path *and query string* to stdout. uvicorn configures logging
+    # in Config.__init__, before it imports this module, so disabling it here
+    # is not undone. The Dockerfile also passes --no-access-log.
+    configure_logging()
+
     @asynccontextmanager
     async def lifespan(application):
         resolved = config or settings()
         application.state.config = resolved
+        configure_telemetry(resolved)
         db_engine = None
         factory = sessions
         if factory is None:
@@ -58,6 +67,7 @@ def create_app(config=None, sessions=None, engine_factory=build_engine, callback
                 await asyncio.to_thread(db_engine.dispose)
 
     application = FastAPI(title="BlindSpot AI Service", version="0.1.0", lifespan=lifespan)
+    application.add_middleware(RequestTelemetryMiddleware)
     if config is not None:
         application.dependency_overrides[settings] = lambda: config
 
@@ -72,6 +82,12 @@ def create_app(config=None, sessions=None, engine_factory=build_engine, callback
 
     @application.exception_handler(OperationError)
     async def operation_error(request, exc):
+        if request.url.path == "/v1/imports" and exc.status == 502:
+            # Extraction errors contain only server-authored descriptions or Pydantic
+            # field locations/types. Never log the provider body or document text.
+            logging.getLogger("aiservice.extraction").warning(
+                "Import extraction failed: %s", exc.message,
+                extra={"status_code": exc.status, "error_type": "OperationError"})
         return JSONResponse(status_code=exc.status, content={"detail": exc.message})
 
     @application.post("/v1/imports", response_model=ExtractionResponse, dependencies=[Depends(require_service_token)])

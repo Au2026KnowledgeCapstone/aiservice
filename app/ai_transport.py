@@ -35,6 +35,12 @@ def priced_amount(model, input_tokens, output_tokens):
     return input_tokens * rate["input"] + output_tokens * rate["output"]
 
 
+# Planning, element selection and assessment are all "compile the one correct
+# answer from this observation" tasks, so sampling variance is pure downside.
+DETERMINISTIC_TEMPERATURE = 0
+DETERMINISTIC_SEED = 20260101
+
+
 class OpenAITransport:
     """One request per structured call; never retries or logs prompts/secrets."""
 
@@ -106,6 +112,19 @@ class OpenAITransport:
                 "json_schema": {"name": schema_name, "strict": True, "schema": self._strict_schema(schema)},
             },
             "store": False,
+            # The engine asks the model to compile a plan against an observed
+            # page, not to write prose: every call wants the single best answer,
+            # never a sample from the distribution. Left unset the provider
+            # defaults to temperature 1.0, and three plans built from one
+            # identical observation came back with different step counts,
+            # different purposes, and one rejected outright by the planner's own
+            # validation. A fixed seed asks the provider to reuse its sampling
+            # path as well. Neither is a guarantee — determinism is documented as
+            # best effort, and `system_fingerprint` changes when the backend
+            # does — but together they remove the variance the engine itself was
+            # introducing.
+            "temperature": DETERMINISTIC_TEMPERATURE,
+            "seed": DETERMINISTIC_SEED,
         }
         if max_output_tokens is not None:
             body["max_tokens"] = max_output_tokens

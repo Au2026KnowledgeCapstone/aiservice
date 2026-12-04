@@ -86,6 +86,14 @@ async def execute_goal(session, page, plan, requirement, provider, sink, on_prog
         if request.resource_type in {"document", "xhr", "fetch", "script"} and len(network) < 20:
             failure = getattr(request, "failure", "") or ""
             code = next((item for item in ("ERR_CONNECTION_REFUSED", "ERR_CONNECTION_RESET", "ERR_NAME_NOT_RESOLVED", "ERR_TIMED_OUT", "ERR_ABORTED", "ERR_BLOCKED_BY_CLIENT") if item in failure), "unavailable")
+            # A cancelled subresource is the client's own doing, never an application
+            # defect: SPA routers routinely abort in-flight link prefetches when the
+            # page settles or the context closes. Recording those made any prefetching
+            # target (every Next.js app) report a false environment failure. A document
+            # abort still counts -- a cancelled navigation is the one case the engine
+            # cannot distinguish from a page that refused to load.
+            if code == "ERR_ABORTED" and request.resource_type != "document":
+                return
             network.append({**network_context(request), "origin": safe_url(request.url), "failure": "Browser request failed", "failure_code": code})
 
     def on_console(message):
@@ -476,10 +484,14 @@ async def execute_goal(session, page, plan, requirement, provider, sink, on_prog
             stage = "network_validation"
             if any(item["critical"] for item in session.policy.denials):
                 raise PolicyDenied("Critical browser requests were blocked")
-            if network:
-                result.classification = "environment_failure"
-                raise EngineError("Relevant network requests failed; goal compliance cannot be assessed reliably.")
-        # Assessment runs only after completed interactions, not after locator/network failure.
+            # A failed request is not a product verdict. This engine judges observable
+            # behaviour, not traffic: a page the browser rendered and the agent drove
+            # successfully is testable regardless of what an analytics beacon, ad call
+            # or router prefetch did alongside it. Recorded failures stay in the run
+            # logs as diagnostics. Policy denials above are a separate concern -- those
+            # are the security boundary, where a blocked request means the run itself
+            # was not permitted to observe what it claims to have observed.
+        # Assessment runs only after completed interactions, not after locator failure.
         stage = "requirement_assessment"
         result.logs.append({"type": "assessment_status", "messages": ["Comparing observed behavior with requirement intent."]})
         await progress()
@@ -494,9 +506,6 @@ async def execute_goal(session, page, plan, requirement, provider, sink, on_prog
         stage = "network_validation"
         if any(item["critical"] for item in session.policy.denials):
             raise PolicyDenied("Critical browser request blocked during assessment")
-        if network:
-            result.classification = "environment_failure"
-            raise EngineError("Relevant network requests failed during assessment; no product verdict was accepted.")
         result.outcome = outcome
         result.classification = classification
         count = sum(item.status == "satisfied" for item in assessment.criteria)
@@ -535,6 +544,14 @@ async def execute_goal(session, page, plan, requirement, provider, sink, on_prog
             result.classification = "invalid_action_contract"
         elif stage == "action_verification":
             result.classification = "action_result_unverified"
+        elif stage == "element_selection":
+            # The plan named a control the page does not unambiguously offer.
+            # Without this branch the dataclass default ("execution_failure")
+            # survived, and that key is absent from outcome._CLASSIFICATION, so
+            # a plain locator failure silently reported as an engine error.
+            result.classification = "element_not_identified"
+        elif stage in {"browser_action", "state_transition", "page_readiness", "observation_capture", "opening_target"}:
+            result.classification = "environment_failure"
         result.observed_behavior = await record_failure(exc)
         if AI_VISION_ENABLED and stage not in {"requirement_assessment", "ai_element_selection", "contract_validation"}:
             images, skipped = load_screenshots(screenshot_bytes, observations)

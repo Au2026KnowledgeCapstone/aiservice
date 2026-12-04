@@ -32,6 +32,33 @@ NAVIGATIONAL_LABEL = re.compile(
 )
 
 
+def establishes_navigation(step, control, entry=None):
+    """Can this control be established as the navigation target the step named?
+
+    The original rule accepted any `<a>` unconditionally and otherwise required
+    the accessible name to contain a word from a fixed English verb list. On a
+    storefront header that is exactly backwards: the cart control is a
+    `<button aria-label="Shopping cart with 0 items">`, which matches no verb in
+    the list and was rejected, while `Search` and `Sign in` are anchors and
+    sailed through. The shortlist therefore contained only wrong controls, and
+    a planned "open the cart" click opened the search panel — three runs
+    running.
+
+    A control whose accessible name matches what the step said it was looking
+    for is navigation by the only evidence available, whatever element it
+    happens to be built from.
+    """
+    role = (control or {}).get("role") or ((control or {}).get("locator") or {}).get("role")
+    if entry or role == "link":
+        return True
+    label = (control or {}).get("name", "") or ""
+    if NAVIGATIONAL_LABEL.search(label):
+        return True
+    declared = _significant_words(getattr(step, "destination_label", None) or "")
+    declared |= _significant_words(getattr(step, "target_description", None) or "")
+    return bool(declared and _significant_words(label) & declared)
+
+
 def effective_purpose(purpose, action, role):
     """`compile_action`'s two silent coercions of `activate`, shared so that
     selection predicts the purpose the compiler will actually apply."""
@@ -66,7 +93,7 @@ def selectable(step, control, observation=None):
         label = control.get("name", "") or ""
         if DESTRUCTIVE_LABEL.search(label):
             return False
-        if not entry and role != "link" and not NAVIGATIONAL_LABEL.search(label):
+        if not establishes_navigation(step, control, entry):
             return False
         return not (control.get("has_form") and control.get("input_type") == "submit")
     if purpose == "activate":
@@ -220,7 +247,7 @@ def compile_action(step, control, observation, history, requirement, configurati
             if role not in NAVIGATION_ROLES:
                 raise ActionContractError("Navigation requires an observed navigation button or link.")
             label = control.get("name", "")
-            if DESTRUCTIVE_LABEL.search(label) or not entry and role != "link" and not NAVIGATIONAL_LABEL.search(label):
+            if DESTRUCTIVE_LABEL.search(label) or not establishes_navigation(step, control, entry):
                 raise ActionContractError("This control cannot be established as navigation; no action was taken.")
             if control.get("has_form") and control.get("input_type") == "submit":
                 raise ActionContractError("A submit button cannot be used as a navigation shortcut.")
@@ -338,6 +365,111 @@ def compile_action(step, control, observation, history, requirement, configurati
     )
 
 
+_WORD_NOISE = frozenset(
+    "the a an to in on of for and or with button link control page view panel "
+    "open close item items from into your my this that".split()
+)
+
+# Labels that say "go somewhere" without naming where, so the destination they
+# reach cannot be checked against them.
+_GENERIC_DESTINATIONS = frozenset("home back return continue next previous close cancel top main site".split())
+
+
+def _significant_words(value):
+    return {word for word in re.findall(r"[^\W_]+", str(value).casefold()) if word not in _WORD_NOISE and len(word) > 2}
+
+
+def unrelated_overlay(step, after, before):
+    """Did the action open a viewport-covering layer that has nothing to do with it?
+
+    A click that misses its target and instead opens a search or menu overlay
+    still changes the page, so the content-changed postcondition alone accepts
+    it — and the overlay then intercepts every later click, so the run fails
+    several steps downstream with an opaque timeout instead of here, where the
+    cause is visible. Observed on a storefront: a planned "add the item to the
+    cart" click selected the header search toggle, passed verification because
+    a full-screen search panel counts as a content change, and blocked the rest
+    of the run.
+
+    Overlays are legitimate, so appearing is not itself a failure: a cart
+    drawer, a confirmation dialog or a detail modal is often exactly what was
+    asked for. The signal is whether the layer that appeared has any lexical
+    relationship to what the step said it was doing.
+    """
+    opened = [item.get("name", "") for item in after.get("interaction_context", {}).get("overlays", [])]
+    if not opened or len(opened) <= len(before.get("interaction_context", {}).get("overlays", [])):
+        return False
+    wanted = _significant_words(" ".join(filter(None, (
+        step.intent, step.target_description, getattr(step, "destination_label", None),
+    ))))
+    if not wanted:
+        return False
+    # Any overlap at all clears it; this rejects only the plainly unrelated.
+    return not any(_significant_words(name) & wanted for name in opened)
+
+
+# A message the application shows to say it refused the input it was given.
+VALIDATION_MESSAGE = re.compile(
+    r"\b(please (select|choose|enter|provide|fill)|is required|are required|required field"
+    r"|must be (selected|chosen|provided|entered)|cannot be (empty|blank)|invalid\b|not valid\b"
+    r"|select (an?|your) \w+ option)",
+    re.I,
+)
+
+
+def _page_text(observation):
+    regions = " ".join(str(region.get("text") or "") for region in observation.get("content_regions", []))
+    return f"{observation.get('accessible_ui') or ''} {regions}"
+
+
+def validation_rejected(after, before):
+    """Did the application answer this action with a validation complaint?
+
+    An in-place action that is refused still repaints the page — the refusal
+    message is itself a content change — so `content_changed` accepted it and
+    the step was recorded as completed. Observed on a storefront: "Add to cart"
+    on a product with unchosen variant options rendered "Please select variant
+    options", the step passed, and the cart stayed empty for the rest of the
+    run while later steps acted as though the item were in it.
+
+    Only newly-appeared text counts, and only when the action stayed on the
+    same page — a form's standing "required fields" legend was there before and
+    is not evidence about this action.
+    """
+    if after.get("url") != before.get("url"):
+        return False
+    appeared = set(_page_text(after).split()) - set(_page_text(before).split())
+    if not appeared:
+        return False
+    return bool(VALIDATION_MESSAGE.search(_page_text(after)) and not VALIDATION_MESSAGE.search(_page_text(before)))
+
+
+def wrong_destination(step, after):
+    """Did a navigation that named its destination land somewhere unrelated?
+
+    When no grounded destination URL exists the postcondition is only
+    `destination_observed`, which any content change satisfies. A click that
+    missed its target and went somewhere else entirely therefore passed, and
+    the run kept going against the wrong page: observed on a storefront, a
+    planned "Checkout" click returned to the product listing, and the next step
+    dutifully reported that checkout asked for no account details — reading a
+    category page. A wrong pass is worse than a failure, so when the step named
+    where it was going, that name has to survive the trip.
+
+    Abstains whenever it cannot judge: no declared destination, a destination
+    that only says "go" (Back, Home, Continue), or a landing page that yields
+    no identity of its own.
+    """
+    declared = _significant_words(getattr(step, "destination_label", None) or "")
+    if not declared or declared <= _GENERIC_DESTINATIONS:
+        return False
+    landing = _significant_words(urlsplit(after.get("url", "")).path.replace("-", " ").replace("/", " "))
+    landing |= _significant_words(" ".join(region.get("name", "") for region in after.get("content_regions", [])))
+    if not landing:
+        return False
+    return not (declared & landing)
+
+
 async def verify_action(bound, session, page, after, before):
     if bound.purpose == "navigate" and not (
         after.get("accessible_ui", "").strip() or after.get("controls")
@@ -351,8 +483,27 @@ async def verify_action(bound, session, page, after, before):
         if not destination_matches(bound.expected, page.url):
             raise ActionContractError("The action did not reach its observed destination URL.")
     elif post in {"destination_observed", "content_changed"}:
-        if after.get("url") == before.get("url") and after.get("visual_content_hash") and after.get("visual_content_hash") == before.get("visual_content_hash"):
+        # Three independent signals, because no one of them covers every real
+        # change. Choosing a product variant leaves the visible words and images
+        # untouched and moves the URL only in its query string — which the
+        # observation strips — so both of the original checks hold still for an
+        # action that demonstrably worked (the variant it selects is what makes
+        # the subsequent add-to-cart succeed). The page-state hash carries the
+        # control states, which is where that change actually lands.
+        unchanged = (
+            after.get("url") == before.get("url")
+            and after.get("visual_content_hash")
+            and after.get("visual_content_hash") == before.get("visual_content_hash")
+            and after.get("page_state_hash") == before.get("page_state_hash")
+        )
+        if unchanged:
             raise ActionContractError("The action did not produce its required observable page change.")
+        if unrelated_overlay(bound.step, after, before):
+            raise ActionContractError("The action opened an unrelated full-screen overlay instead of its intended change.")
+        if post == "destination_observed" and wrong_destination(bound.step, after):
+            raise ActionContractError("The page reached does not match the destination this step named.")
+        if validation_rejected(after, before):
+            raise ActionContractError("The application rejected this action with a validation message; it did not take effect.")
     elif post in {"value_matches", "option_matches", "checked_matches"}:
         matches = [item for item in after["controls"] if control_identity(item) == bound.identity]
         if len(matches) != 1:

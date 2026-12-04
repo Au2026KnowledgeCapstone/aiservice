@@ -12,6 +12,12 @@ Unknown values fail at startup.
 
 ## Running
 
+Filtered request logs are always on: one structured JSON record per request on
+stdout, with a sanitized route instead of the raw path, and uvicorn's own access
+log (which includes query strings) disabled. Optional Sentry error monitoring
+and distributed tracing are documented in
+[docs/telemetry.md](docs/telemetry.md); a blank DSN keeps those disabled.
+
 From the repository root:
 
 ```sh

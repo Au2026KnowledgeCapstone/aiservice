@@ -6,6 +6,22 @@ from urllib.parse import urlsplit
 from app.operations.errors import OperationError
 from app.operations.schemas import VerificationResponse
 from app.operations.verification_logging import VerificationLog, blocked_reason, request_metadata
+from engines.mvp.login import SETTLE_TIMEOUT_MS, attempt_login
+
+# The shared login module's canonical step names, in this module's log vocabulary.
+VERIFICATION_STEP_NAMES = {
+    'auth.find_login_form': 'locate_login_form',
+    'auth.fill_username': 'fill_username',
+    'auth.fill_password': 'fill_password',
+    'auth.submit': 'submit_login',
+    'auth.confirm': 'check_auth_response',
+}
+
+
+def verification_step(trace):
+    def step(name):
+        return trace.step(VERIFICATION_STEP_NAMES.get(name, name))
+    return step
 
 
 async def target(url, config, approved=None):
@@ -116,27 +132,29 @@ class BrowserVerifier:
                         page.set_default_timeout(min(10000, self.config.verification_timeout_seconds * 1000))
                         async with trace.step('open_login_page'):
                             await page.goto(request.target_url, wait_until='domcontentloaded')
-                        async with trace.step('fill_username'):
-                            await page.locator(values.get('username_selector', 'input[type="email"], input[name="username"]')).first.fill(username)
-                        async with trace.step('fill_password'):
-                            await page.locator(values.get('password_selector', 'input[type="password"]')).first.fill(password)
-                        def is_login_response(reply):
-                            return reply.request.method.upper() == 'POST'
-                        async with trace.step('submit_login'):
-                            async with page.expect_response(
-                                is_login_response,
-                                timeout=min(10000, self.config.verification_timeout_seconds * 1000),
-                            ) as auth_response_info:
-                                await page.locator(values.get('submit_selector', 'button[type="submit"], input[type="submit"]')).first.click()
-                        auth_response = await auth_response_info.value
-                        async with trace.step('check_auth_response'):
-                            if auth_response.status != 200:
-                                trace.emit('verification.auth_result', 'rejected', http_status=auth_response.status)
-                                return response('rejected', 'login_failed')
-                            trace.emit('verification.auth_result', 'succeeded', http_status=200)
-                        async with trace.step('validate_landing_origin'):
-                            await target(page.url, self.config, approved)
-                        return response('verified', 'success_observed')
+
+                        async def navigate(url):
+                            await target(url, self.config, approved)
+                            await page.goto(url, wait_until='domcontentloaded')
+
+                        status, reason, signals = await attempt_login(
+                            page, values, step=verification_step(trace), navigate=navigate,
+                            timeout_ms=min(SETTLE_TIMEOUT_MS, self.config.verification_timeout_seconds * 1000),
+                        )
+                        if signals is not None:
+                            trace.emit('verification.auth_signals', 'observed', **signals.as_details())
+                        if status == 'verified':
+                            trace.emit('verification.auth_result', 'succeeded')
+                            async with trace.step('validate_landing_origin'):
+                                await target(page.url, self.config, approved)
+                            return response('verified', 'success_observed')
+                        if status == 'rejected':
+                            trace.emit('verification.auth_result', 'rejected')
+                            return response('rejected', 'login_failed')
+                        # No form found, or the page did not change enough to prove
+                        # a sign-in; neither confirms nor disproves the credentials.
+                        trace.emit('verification.auth_result', 'inconclusive', reason=reason)
+                        return response('inconclusive', 'success_condition_missing')
                     finally:
                         await browser.close()
         except (PlaywrightTimeout, TimeoutError):

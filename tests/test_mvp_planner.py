@@ -1,5 +1,5 @@
 """Step 5 checkpoint (planner.py): generate_plan validates the AI's proposal
-before it can run, and always sends allow_writes=False."""
+before it can run, and scopes the write policy it sends to the target."""
 import json
 import os
 import threading
@@ -55,7 +55,12 @@ VALID_PLAN = {
 }
 
 
-async def test_generate_plan_always_forbids_writes(fixture_url):
+async def test_generate_plan_permits_writes_on_the_target_only(fixture_url):
+    """Write flows (checkout, record creation) are the requirement, not a side effect.
+
+    Under the previous read-only policy the planner skipped the state-creating
+    step and execution stopped at a control that only exists afterwards.
+    """
     session = await open_session(Target(fixture_url, 1280, 800), Credentials({}))
     try:
         context, page = await session.open_context()
@@ -64,7 +69,9 @@ async def test_generate_plan_always_forbids_writes(fixture_url):
             observation = await session.observe(page)
             provider = RecordingProvider(VALID_PLAN)
             plan = await generate_plan(provider, {"id": "r1", "acceptance_criteria": ["x"]}, observation, fixture_url)
-            assert provider.sent_execution_policy == {"allow_writes": False, "allowed_write_urls": [], "max_actions": 15}
+            assert provider.sent_execution_policy == {
+                "allow_writes": True, "allowed_write_urls": [fixture_url], "max_actions": 15,
+            }
             assert plan.steps[0].action == "click"
         finally:
             await context.close()
