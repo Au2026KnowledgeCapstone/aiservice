@@ -1,0 +1,140 @@
+"""LiveViewHub fanout: a viewer must never slow down or break a run.
+
+No browser and no network. A fake CDP session stands in for Playwright so the
+backpressure and lifecycle rules can be asserted directly.
+"""
+import asyncio
+
+from app.jobs.live_view import LiveViewHub
+
+
+class FakeCdp:
+    def __init__(self):
+        self.sent = []
+        self.handlers = {}
+        self.detached = False
+
+    def on(self, event, handler):
+        self.handlers[event] = handler
+
+    async def send(self, method, params=None):
+        self.sent.append((method, params))
+
+    async def detach(self):
+        self.detached = True
+
+    async def emit_frame(self, data="BASE64JPEG", session_id="s1"):
+        self.handlers["Page.screencastFrame"]({"data": data, "sessionId": session_id})
+        await asyncio.sleep(0)  # Let the handler's task run.
+
+
+class FakeContext:
+    def __init__(self, cdp):
+        self.cdp = cdp
+
+    async def new_cdp_session(self, page):
+        return self.cdp
+
+
+class FakePage:
+    def __init__(self):
+        self.cdp = FakeCdp()
+        self.context = FakeContext(self.cdp)
+
+
+async def test_subscriber_learns_whether_a_browser_is_attached_yet():
+    hub = LiveViewHub()
+    waiting = hub.subscribe("run-1")
+    assert waiting.get_nowait() == {"type": "state", "state": "waiting"}
+
+    await hub.attach("run-1", FakePage())
+    live = hub.subscribe("run-1")
+    assert live.get_nowait() == {"type": "state", "state": "live"}
+
+
+async def test_attach_starts_a_view_only_screencast_and_acks_each_frame():
+    hub = LiveViewHub()
+    page = FakePage()
+    viewer = hub.subscribe("run-1")
+    await hub.attach("run-1", page)
+
+    method, params = page.cdp.sent[0]
+    assert method == "Page.startScreencast"
+    assert params["format"] == "jpeg"
+    assert params["everyNthFrame"] == 2
+
+    await page.cdp.emit_frame(data="FRAME-1")
+    messages = [viewer.get_nowait() for _ in range(viewer.qsize())]
+    assert {"type": "frame", "data": "FRAME-1"} in messages
+    # Without the ack, Chrome stops sending frames after the first one.
+    assert ("Page.screencastFrameAck", {"sessionId": "s1"}) in page.cdp.sent
+
+
+async def test_a_slow_viewer_drops_old_frames_instead_of_blocking():
+    hub = LiveViewHub()
+    viewer = hub.subscribe("run-1")
+    viewer.get_nowait()  # Discard the initial state message.
+
+    for index in range(6):
+        hub._publish("run-1", {"type": "frame", "data": f"FRAME-{index}"})
+
+    # The queue is bounded, so a viewer that never reads cannot grow memory
+    # without limit or stall the run; it simply misses the frames in between.
+    assert viewer.qsize() == 2
+    assert [viewer.get_nowait()["data"] for _ in range(2)] == ["FRAME-4", "FRAME-5"]
+
+
+async def test_detach_stops_the_screencast_and_reports_waiting():
+    hub = LiveViewHub()
+    page = FakePage()
+    await hub.attach("run-1", page)
+    viewer = hub.subscribe("run-1")
+    viewer.get_nowait()
+
+    await hub.detach("run-1", page)
+    assert ("Page.stopScreencast", None) in page.cdp.sent
+    assert page.cdp.detached is True
+    assert viewer.get_nowait() == {"type": "state", "state": "waiting"}
+    assert "run-1" not in hub.pages
+
+
+async def test_detaching_a_page_that_is_no_longer_current_is_ignored():
+    hub = LiveViewHub()
+    first, second = FakePage(), FakePage()
+    await hub.attach("run-1", first)
+    await hub.attach("run-1", second)
+
+    # attach() replaced the first page, so a late detach for it must not
+    # tear down the screencast the run is currently using.
+    await hub.detach("run-1", first)
+    assert hub.pages["run-1"][0] is second
+    assert second.cdp.detached is False
+
+
+async def test_finish_detaches_and_tells_viewers_the_run_is_over():
+    hub = LiveViewHub()
+    page = FakePage()
+    await hub.attach("run-1", page)
+    viewer = hub.subscribe("run-1")
+
+    await hub.finish("run-1")
+    messages = [viewer.get_nowait() for _ in range(viewer.qsize())]
+    assert messages[-1] == {"type": "state", "state": "finished"}
+    assert page.cdp.detached is True
+
+
+async def test_a_run_without_an_id_is_never_attached():
+    hub = LiveViewHub()
+    await hub.attach(None, FakePage())
+    assert hub.pages == {}
+
+
+async def test_unsubscribing_the_last_viewer_forgets_the_run():
+    hub = LiveViewHub()
+    viewer = hub.subscribe("run-1")
+    assert "run-1" in hub.viewers
+
+    hub.unsubscribe("run-1", viewer)
+    assert "run-1" not in hub.viewers
+    # Publishing to a run nobody is watching must not raise.
+    hub._publish("run-1", {"type": "frame", "data": "ignored"})
