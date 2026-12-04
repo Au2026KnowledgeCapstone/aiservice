@@ -1,0 +1,94 @@
+"""Process-local, view-only CDP screencast fanout for active browser runs."""
+import asyncio
+import logging
+
+logger = logging.getLogger(__name__)
+
+
+class LiveViewHub:
+    def __init__(self):
+        self.viewers: dict[str, set[asyncio.Queue[dict]]] = {}
+        self.pages: dict[str, tuple[object, object]] = {}
+
+    def subscribe(self, run_id: str) -> asyncio.Queue[dict]:
+        queue: asyncio.Queue[dict] = asyncio.Queue(maxsize=2)
+        self.viewers.setdefault(run_id, set()).add(queue)
+        self._offer(queue, {"type": "state", "state": "live" if run_id in self.pages else "waiting"})
+        return queue
+
+    def unsubscribe(self, run_id: str, queue: asyncio.Queue[dict]) -> None:
+        subscribers = self.viewers.get(run_id)
+        if subscribers is not None:
+            subscribers.discard(queue)
+            if not subscribers:
+                self.viewers.pop(run_id, None)
+
+    def _publish(self, run_id: str, message: dict) -> None:
+        for queue in tuple(self.viewers.get(run_id, ())):
+            self._offer(queue, message)
+
+    @staticmethod
+    def _offer(queue: asyncio.Queue[dict], message: dict) -> None:
+        if queue.full():
+            try:
+                queue.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+        try:
+            queue.put_nowait(message)
+        except asyncio.QueueFull:
+            pass
+
+    async def attach(self, run_id: str | None, page) -> None:
+        if not run_id:
+            return
+        previous = self.pages.get(run_id)
+        if previous:
+            await self.detach(run_id, previous[0])
+        cdp = await page.context.new_cdp_session(page)
+
+        async def frame(event):
+            try:
+                self._publish(run_id, {"type": "frame", "data": event["data"]})
+                await cdp.send("Page.screencastFrameAck", {"sessionId": event["sessionId"]})
+            except Exception:
+                logger.debug("Live browser frame delivery stopped")
+
+        cdp.on("Page.screencastFrame", lambda event: asyncio.create_task(frame(event)))
+        await cdp.send("Page.startScreencast", {
+            "format": "jpeg", "quality": 65, "maxWidth": 1440, "maxHeight": 1000,
+            "everyNthFrame": 2,
+        })
+        self.pages[run_id] = (page, cdp)
+        self._publish(run_id, {"type": "state", "state": "live"})
+
+    async def detach(self, run_id: str | None, page) -> None:
+        if not run_id:
+            return
+        current = self.pages.get(run_id)
+        if not current or current[0] is not page:
+            return
+        self.pages.pop(run_id, None)
+        try:
+            await current[1].send("Page.stopScreencast")
+        except Exception:
+            pass
+        try:
+            await current[1].detach()
+        except Exception:
+            pass
+        self._publish(run_id, {"type": "state", "state": "waiting"})
+
+    async def finish(self, run_id: str) -> None:
+        current = self.pages.get(run_id)
+        if current:
+            await self.detach(run_id, current[0])
+        self._publish(run_id, {"type": "state", "state": "finished"})
+
+    async def stream(self, run_id: str):
+        queue = self.subscribe(run_id)
+        try:
+            while True:
+                yield await queue.get()
+        finally:
+            self.unsubscribe(run_id, queue)

@@ -24,11 +24,12 @@ logger = logging.getLogger(__name__)
 
 
 class JobRunner:
-    def __init__(self, config: Settings, sessions: sessionmaker, engine_factory=build_engine, provider_factory=MeteredProvider):
+    def __init__(self, config: Settings, sessions: sessionmaker, engine_factory=build_engine, provider_factory=MeteredProvider, live_views=None):
         self.config = config
         self.sessions = sessions
         self.engine_factory = engine_factory
         self.provider_factory = provider_factory
+        self.live_views = live_views
         self.semaphore = asyncio.Semaphore(config.max_concurrent_jobs)
         self.tasks: set[asyncio.Task] = set()
         self.admissions: set[asyncio.Task] = set()
@@ -170,6 +171,8 @@ class JobRunner:
             await self.status(envelope.job_id, "failed", type(exc).__name__)
         finally:
             await trace.flush()
+            if self.live_views is not None:
+                await self.live_views.finish(envelope.run_id)
 
     async def execute(self, envelope, trace=None):
         engine = None
@@ -187,6 +190,7 @@ class JobRunner:
                 Target(
                     envelope.target_url, envelope.viewport_width, envelope.viewport_height, trace,
                     envelope.application_map, envelope.environment_id, envelope.environment_revision,
+                    envelope.run_id, self.live_views,
                 ),
                 Credentials(envelope.credentials),
             )

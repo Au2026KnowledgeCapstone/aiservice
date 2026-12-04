@@ -181,6 +181,8 @@ class MvpSession:
         self.discovery_hint = ""
         self.recording_started_at = None
         self.auth_evidence = {"method": "credentials" if state else "none", "login_completed": bool(state), "isolated_session_verified": False}
+        self.live_views = target.live_views
+        self.run_id = target.run_id
 
     async def open_context(self, anonymous: bool = False):
         """A fresh context per requirement, carrying login forward via storage_state.
@@ -202,6 +204,11 @@ class MvpSession:
         await context.route("**/*", route_handler)
         await context.route_web_socket("**/*", lambda ws: ws.close())
         page = await context.new_page()
+        if self.live_views is not None:
+            try:
+                await self.live_views.attach(self.run_id, page)
+            except Exception:
+                pass  # A viewer failure must never fail the product validation run.
         page.on("dialog", lambda dialog: asyncio.ensure_future(dialog.dismiss()))
         await _attach_cdp_policy(context, page, self.policy, self.trace)
         return context, page
@@ -356,6 +363,7 @@ async def open_session(target: Target, credentials: Credentials) -> MvpSession:
                         viewport={"width": target.viewport_width, "height": target.viewport_height},
                     )
                 context.set_default_timeout(PAGE_DEFAULT_TIMEOUT_MS)
+                page = None
                 try:
 
                     async def route_handler(route):
@@ -364,6 +372,11 @@ async def open_session(target: Target, credentials: Credentials) -> MvpSession:
                     await context.route("**/*", route_handler)
                     await context.route_web_socket("**/*", lambda ws: ws.close())
                     page = await context.new_page()
+                    if target.live_views is not None:
+                        try:
+                            await target.live_views.attach(target.run_id, page)
+                        except Exception:
+                            pass
                     await _attach_cdp_policy(context, page, policy, target.trace)
                     async with trace_step(target.trace, "browser.open_target", "Open the configured application page."):
                         await policy.check(target.url, "GET", True)
@@ -372,6 +385,8 @@ async def open_session(target: Target, credentials: Credentials) -> MvpSession:
                     if logged_in:
                         state = await context.storage_state()
                 finally:
+                    if target.live_views is not None and page is not None:
+                        await target.live_views.detach(target.run_id, page)
                     await context.close()
             except BaseException:
                 await browser.close()
