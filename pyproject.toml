@@ -14,6 +14,10 @@ dependencies = [
     # only >=1.44, so the range must be capped here until FastAPI catches up.
     "opentelemetry-api>=1.45.2,<1.46",
     "uvicorn>=0.34,<1",
+    # Plain uvicorn ships no WebSocket protocol, so /v1/live/{run_id} cannot
+    # complete a handshake without this. uvicorn's auto-detection picks its
+    # sans-io implementation when websockets is importable.
+    "websockets>=17,<18",
     "sqlalchemy>=2,<3",
     "psycopg2-binary",
     "alembic",
