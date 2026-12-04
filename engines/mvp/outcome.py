@@ -24,15 +24,27 @@ _CRITERION_VERDICT = {"satisfied": "pass", "violated": "fail", "inconclusive": "
 _CLASSIFICATION = {
     "goal_satisfied": "criteria_satisfied",
     "potential_requirement_discrepancy": "criteria_violated",
-    "partial_coverage": "execution_error",
-    "missing_coverage": "execution_error",
+    # A coverage gap is not an engine error. The requirement could not be
+    # exercised because the environment did not offer what it needs — a
+    # storefront asked for an admin-only feature, a view with no test data.
+    # Reporting those as execution_error told users BlindSpot had broken when
+    # the honest answer is that this environment cannot answer the question.
+    "partial_coverage": "environment_failure",
+    "missing_coverage": "environment_failure",
+    "possible_missing_test_data": "environment_failure",
     "policy_blocked": "environment_failure",
     "environment_failure": "environment_failure",
-    "assessment_failure": "execution_error",
-    "ai_execution_failure": "execution_error",
     "invalid_action_contract": "locator_failure",
     "action_result_unverified": "locator_failure",
-    "possible_missing_test_data": "execution_error",
+    "element_not_identified": "locator_failure",
+    # Genuine engine faults: the run reached a stage and the engine itself
+    # could not complete it.
+    "assessment_failure": "execution_error",
+    "ai_execution_failure": "execution_error",
+    "execution_failure": "execution_error",
+    # The planner produced a plan its own validation rejects. The application
+    # was never touched, so this is ours, not the environment's.
+    "invalid_plan": "execution_error",
 }
 
 

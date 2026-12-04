@@ -535,6 +535,14 @@ async def execute_goal(session, page, plan, requirement, provider, sink, on_prog
             result.classification = "invalid_action_contract"
         elif stage == "action_verification":
             result.classification = "action_result_unverified"
+        elif stage == "element_selection":
+            # The plan named a control the page does not unambiguously offer.
+            # Without this branch the dataclass default ("execution_failure")
+            # survived, and that key is absent from outcome._CLASSIFICATION, so
+            # a plain locator failure silently reported as an engine error.
+            result.classification = "element_not_identified"
+        elif stage in {"browser_action", "state_transition", "page_readiness", "observation_capture", "opening_target"}:
+            result.classification = "environment_failure"
         result.observed_behavior = await record_failure(exc)
         if AI_VISION_ENABLED and stage not in {"requirement_assessment", "ai_element_selection", "contract_validation"}:
             images, skipped = load_screenshots(screenshot_bytes, observations)

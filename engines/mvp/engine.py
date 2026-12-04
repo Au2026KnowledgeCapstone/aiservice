@@ -12,12 +12,13 @@ from engines.base import (
 )
 from engines.mvp.browser import MvpSession, open_session
 from engines.mvp.diagnostics import explain_error
+from engines.mvp.errors import ActionContractError, EngineError, PolicyDenied
 from engines.mvp.exploration import explore, planning_map
 from engines.mvp.execution import Execution
 from engines.mvp.goal_executor import execute_goal
 from engines.mvp.outcome import to_requirement_outcome
 from engines.mvp.planner import generate_plan
-from engines.mvp.requirement import as_dict
+from engines.mvp.requirement import as_dict, requires_anonymous_session
 from engines.mvp.tracing import trace_step
 
 
@@ -46,8 +47,17 @@ class MvpEngine(BaseEngine):
         except Exception as exc:
             # An engine returns a value; it does not let an environment flake
             # abort every other requirement in this run.
+            #
+            # A plan that violates the engine's own contract is not the
+            # environment's fault, though, and reporting it as one tells the
+            # user to go look at an application that is behaving perfectly.
+            # generate_plan raises ActionContractError/EngineError for its own
+            # validation rules (a fill step naming several fields, a submit
+            # that did not declare its mutation) before the browser is touched.
+            planning_fault = isinstance(exc, (ActionContractError, EngineError)) and not isinstance(exc, PolicyDenied)
             execution = Execution(
-                outcome="INCONCLUSIVE", classification="environment_failure",
+                outcome="INCONCLUSIVE",
+                classification="invalid_plan" if planning_fault else "environment_failure",
                 observed_behavior=explain_error(exc, "preparing the run"),
             )
         return to_requirement_outcome(requirement, execution)
@@ -64,7 +74,17 @@ class MvpEngine(BaseEngine):
         if application_map is None:
             async with trace_step(session.trace, "requirement.discover", "Read the target page and its visible controls.", requirement_index=getattr(session, "requirement_index", None)):
                 application_map = await self._discover(session, requirement_dict, sink)
-        context, page = await session.open_context()
+        # A requirement about what a visitor can do without an account cannot be
+        # evidenced from the run-level signed-in session.
+        anonymous = requires_anonymous_session(requirement_dict)
+        context, page = await session.open_context(anonymous=anonymous)
+        restore_auth = None
+        if anonymous and session.auth_evidence.get("login_completed"):
+            restore_auth = dict(session.auth_evidence)
+            session.auth_evidence = {
+                "method": "none", "login_completed": False, "isolated_session_verified": False,
+                "withheld_for_anonymous_requirement": True,
+            }
         try:
             await session.open_landing(page)
             observation = await session.observe(page)
@@ -75,6 +95,8 @@ class MvpEngine(BaseEngine):
             async with trace_step(session.trace, "requirement.execute", "Execute the planned browser checks.", requirement_index=getattr(session, "requirement_index", None)):
                 return await execute_goal(session, page, plan, requirement_dict, self.provider, sink)
         finally:
+            if restore_auth is not None:
+                session.auth_evidence = restore_auth
             await context.close()
 
     async def _discover(self, session: MvpSession, requirement_dict: dict, sink: EvidenceSink):

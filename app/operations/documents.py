@@ -10,13 +10,15 @@ from pathlib import PurePosixPath
 from app.operations.errors import OperationError
 
 MAX_BYTES = 10 * 1024 * 1024
-# Every passage block goes to the extraction model in a single chat completion
-# (see extraction.py), so this is a prompt budget, not a storage limit:
-# ~150,000 characters is roughly 38k input tokens, comfortably inside the
-# context of the models in use. It was 110,000, which rejected an ordinary
-# 32-page PRD plus 50-page SRS pair (123,092 characters combined) even though
-# each document was individually well inside the 90,000 per-document cap.
+# A work and cost budget rather than a storage limit: extraction now issues one request
+# per passage (see extraction.py), so ~150,000 characters is roughly 75 model calls.
+# It was 110,000, which rejected an ordinary 32-page PRD plus 50-page SRS pair (123,092
+# characters combined) even though each document was individually well inside the
+# 90,000 per-document cap.
 MAX_TEXT = 150_000
+BLOCK_SIZE = 2000
+# Long enough to contain a whole requirement-table row that would otherwise be split.
+BLOCK_OVERLAP = 250
 ALLOWED = {
     '.txt': {'text/plain', 'application/octet-stream'},
     '.md': {'text/markdown', 'text/plain', 'application/octet-stream'},
@@ -30,7 +32,7 @@ def normalize(documents):
     roles = [d.role for d in documents]
     if 'brd' not in roles or len(set(roles)) != len(roles) or len({d.id for d in documents}) != len(documents):
         raise OperationError("Provide distinct document IDs, one PRD, and optionally one SRS and one design specification.", 422)
-    blocks, warnings, total = [], [], 0
+    blocks, warnings, total, total_text = [], [], 0, 0
     for document in documents:
         filename = document.filename
         suffix = PurePosixPath(filename).suffix.lower()
@@ -69,12 +71,19 @@ def normalize(documents):
         if len(text) > 90_000:
             raise OperationError("Document text exceeds the size limit.", 413)
         # Model chooses passage IDs; excerpts and offsets are attached by this server.
-        for start in range(0, len(text), 2000):
-            excerpt = text[start:start + 2000]
+        # Consecutive passages overlap, because a hard cut dropped any requirement whose
+        # table row straddled the boundary: neither side held a complete row, so the row
+        # was unextractable. Extraction dedupes the rows this makes appear twice.
+        for start in range(0, len(text), BLOCK_SIZE - BLOCK_OVERLAP):
+            excerpt = text[start:start + BLOCK_SIZE]
             if excerpt.strip():
                 blocks.append({'id': f'{document.id}:{start}', 'document_id': document.id, 'role': document.role,
                                'start': start, 'end': start + len(excerpt), 'text': excerpt})
-    combined = sum(len(b['text']) for b in blocks)
+            if start + BLOCK_SIZE >= len(text):
+                break
+        total_text += len(text)
+    # Measured on document text, not on blocks: overlap must not consume the budget.
+    combined = total_text
     if combined > MAX_TEXT:
         raise OperationError(
             f"Combined document text is {combined:,} characters; the limit is {MAX_TEXT:,}. "
