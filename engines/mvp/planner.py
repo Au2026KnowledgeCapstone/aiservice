@@ -265,7 +265,17 @@ def _field_step_fault(step, mapped, observed_controls):
     if step.value and re.search(r"\b(test value for|for each|for all|appropriate value|sample values|fill in)\b", step.value, re.I):
         return "A field action carried a placeholder instruction instead of one concrete value."
     if mapped is not None:
-        requested = _words(description) - _words("the a an input textbox field control labeled labelled named placeholder")
+        # The subset test below demands every remaining word appear in the control's
+        # accessible name, so any word describing the control's TYPE or POSITION
+        # rather than its name fails a control that was observed perfectly well.
+        # "Checkbox beside 'Product Detail Page'" is the plain way to describe a
+        # checkbox whose accessible name is only "Product Detail Page", and it was
+        # silently truncating the plan at that step.
+        requested = _words(description) - _words(
+            "the a an input textbox field control labeled labelled named placeholder "
+            "checkbox box option radio switch toggle button beside next adjacent "
+            "row item entry list panel section"
+        )
         fields = [c for c in observed_controls if c.get("role") in {"textbox", "searchbox", "spinbutton", "combobox", "listbox", "checkbox", "radio", "switch"}]
         if not any(requested and requested <= _words(" ".join(str(c.get(k) or "") for k in ("name", "label", "placeholder"))) for c in fields):
             return "A planned field was not observed; the form or account prerequisite it needs was not reachable."
@@ -289,10 +299,19 @@ def validate_atomic_fields(plan, observation):
     """
     mapped = observation.get("application_map")
     observed_controls = [*observation.get("controls", []), *[c for state in (mapped or {}).get("states", []) for c in state.get("controls", [])]]
+    # Only the initial page has been observed. Once the plan navigates, a field on
+    # the destination cannot be in `observed_controls` -- judging it against the
+    # start page truncated every plan of the shape "go to a page, then act on it",
+    # silently and with no failure event. Past the first navigation the structural
+    # rules still apply (one field, one concrete value); the was-it-observed test
+    # does not, and passing mapped=None is what turns it off.
+    departed = False
     for index, step in enumerate(plan.steps):
+        if step.action == "navigate" or step.purpose == "navigate" or step.expected_change == "url":
+            departed = True
         if step.action not in {"fill", "select", "check"}:
             continue
-        fault = _field_step_fault(step, mapped, observed_controls)
+        fault = _field_step_fault(step, None if departed else mapped, observed_controls)
         if fault is None:
             continue
         if index == 0:
