@@ -341,6 +341,82 @@ async def test_checkpoint_tolerates_motion_but_not_broken_or_shifted_pages(fast_
         await session.close()
 
 
+# --- The live-view cursor is measured before the click, never instead of it ----
+
+
+class RecordingHub:
+    """Stands in for LiveViewHub; only set_cursor reaches it from the executor."""
+
+    def __init__(self, sequence):
+        self.sequence = sequence
+
+    def set_cursor(self, run_id, cursor):
+        self.sequence.append(("cursor", cursor and cursor["phase"], cursor))
+
+    async def attach(self, run_id, page):
+        pass  # No screencast: this fixture is about the cursor, not the frames.
+
+    async def detach(self, run_id, page):
+        pass
+
+
+async def _run_with_a_recording_hub(url, before_run=None):
+    sequence = []
+    session = await open_session(Target(url, 1280, 800, run_id="run-1", live_views=RecordingHub(sequence)), Credentials({}))
+    try:
+        context, page = await session.open_context()
+        try:
+            await session.open_landing(page)
+            await page.expose_binding("__clicked", lambda source: sequence.append(("click", None, None)))
+            await page.evaluate("() => document.getElementById('reveal').addEventListener('click', () => window.__clicked())")
+            if before_run:
+                await before_run(session)
+            result = await execute_goal(session, page, plan(), requirement(), FakeAssessmentProvider(), FakeSink())
+            return sequence, result
+        finally:
+            await context.close()
+    finally:
+        await session.close()
+
+
+async def test_the_cursor_is_published_before_the_click_not_after(fixture_url):
+    """"About to click" is the entire feature: a dot that arrives after the page
+    has already reacted shows nothing a screenshot would not."""
+    sequence, result = await _run_with_a_recording_hub(fixture_url)
+    assert result.outcome == "PASS", (result.classification, result.observed_behavior)
+
+    phases = [name for kind, name, _ in sequence if kind == "cursor"]
+    assert [kind for kind, _, _ in sequence] == ["cursor", "click", "cursor", "cursor"], sequence
+    assert phases == ["aiming", "acting", None], sequence
+    # Measured, not guessed: a real bounding_box normalized against the viewport.
+    aiming = next(cursor for kind, name, cursor in sequence if name == "aiming")
+    assert 0.0 < aiming["x"] < 1.0 and 0.0 < aiming["y"] < 1.0, aiming
+    assert aiming["action"] == "click"
+    assert aiming["label"] == "Reveal Secret button"
+
+
+async def test_a_cursor_failure_does_not_fail_the_step(fixture_url):
+    """A viewer aid gets no vote on the verdict."""
+
+    async def break_the_measurement(session):
+        async def refuse(*args, **kwargs):
+            raise RuntimeError("element handle is detached")
+
+        original = session.resolve_element
+
+        async def resolve(element_id):
+            target = await original(element_id)
+            target.scroll_into_view_if_needed = refuse
+            return target
+
+        session.resolve_element = resolve
+
+    sequence, result = await _run_with_a_recording_hub(fixture_url, break_the_measurement)
+    assert result.outcome == "PASS", (result.classification, result.observed_behavior)
+    assert [name for kind, name, _ in sequence if kind == "cursor"] == [None], sequence
+    assert ("click", None, None) in sequence
+
+
 # --- Run #4: the observed control's DOM node is replaced during the AI call ----
 
 REACT_RERENDER_HTML = b"""

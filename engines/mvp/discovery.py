@@ -182,6 +182,12 @@ class ObservedControl:
     async def get_attribute(self, key):
         return await self.node.get_attribute(key)
 
+    async def scroll_into_view_if_needed(self, timeout=None):
+        await self.node.scroll_into_view_if_needed(timeout=timeout)
+
+    async def bounding_box(self):
+        return await self.node.bounding_box()
+
 
 def sanitize(value, redactor):
     if isinstance(value, str):

@@ -9,6 +9,12 @@ class LiveViewHub:
     def __init__(self):
         self.viewers: dict[str, set[asyncio.Queue[dict]]] = {}
         self.pages: dict[str, tuple[object, object]] = {}
+        self.cursors: dict[str, dict | None] = {}
+
+    def set_cursor(self, run_id: str | None, cursor: dict | None) -> None:
+        """Latest measured cursor for a run. Published with the next frame."""
+        if run_id:
+            self.cursors[run_id] = cursor
 
     def subscribe(self, run_id: str) -> asyncio.Queue[dict]:
         queue: asyncio.Queue[dict] = asyncio.Queue(maxsize=2)
@@ -49,7 +55,14 @@ class LiveViewHub:
 
         async def frame(event):
             try:
-                self._publish(run_id, {"type": "frame", "data": event["data"]})
+                message = {"type": "frame", "data": event["data"]}
+                # Riding on the frame rather than arriving as its own message: a
+                # standalone cursor would be evictable by frame pressure, which
+                # peaks exactly when the cursor matters most.
+                cursor = self.cursors.get(run_id)
+                if cursor is not None:
+                    message["cursor"] = cursor
+                self._publish(run_id, message)
                 await cdp.send("Page.screencastFrameAck", {"sessionId": event["sessionId"]})
             except Exception:
                 logger.debug("Live browser frame delivery stopped")
@@ -69,6 +82,8 @@ class LiveViewHub:
         if not current or current[0] is not page:
             return
         self.pages.pop(run_id, None)
+        # A dot must not outlive the page that was measured to produce it.
+        self.cursors.pop(run_id, None)
         try:
             await current[1].send("Page.stopScreencast")
         except Exception:
@@ -83,6 +98,7 @@ class LiveViewHub:
         current = self.pages.get(run_id)
         if current:
             await self.detach(run_id, current[0])
+        self.cursors.pop(run_id, None)
         self._publish(run_id, {"type": "state", "state": "finished"})
 
     async def stream(self, run_id: str):

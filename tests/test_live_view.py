@@ -42,6 +42,10 @@ class FakePage:
         self.context = FakeContext(self.cdp)
 
 
+def _drain(viewer):
+    return [viewer.get_nowait() for _ in range(viewer.qsize())]
+
+
 async def test_subscriber_learns_whether_a_browser_is_attached_yet():
     hub = LiveViewHub()
     waiting = hub.subscribe("run-1")
@@ -121,6 +125,74 @@ async def test_finish_detaches_and_tells_viewers_the_run_is_over():
     messages = [viewer.get_nowait() for _ in range(viewer.qsize())]
     assert messages[-1] == {"type": "state", "state": "finished"}
     assert page.cdp.detached is True
+
+
+async def test_a_frame_carries_the_current_cursor():
+    hub = LiveViewHub()
+    page = FakePage()
+    viewer = hub.subscribe("run-1")
+    await hub.attach("run-1", page)
+    hub.set_cursor("run-1", {"x": 0.42, "y": 0.31, "phase": "aiming", "action": "click", "label": "Submit order"})
+
+    await page.cdp.emit_frame(data="FRAME-1")
+    frames = [message for message in _drain(viewer) if message["type"] == "frame"]
+    assert frames[-1]["cursor"]["x"] == 0.42
+    assert frames[-1]["cursor"]["phase"] == "aiming"
+
+
+async def test_a_frame_without_a_cursor_has_no_cursor_key():
+    hub = LiveViewHub()
+    page = FakePage()
+    viewer = hub.subscribe("run-1")
+    await hub.attach("run-1", page)
+
+    await page.cdp.emit_frame(data="FRAME-1")
+    frames = [message for message in _drain(viewer) if message["type"] == "frame"]
+    # Absent, not None: absent means "draw nothing", never "draw at the last place".
+    assert "cursor" not in frames[-1]
+
+
+async def test_a_cleared_cursor_is_absent_rather_than_null():
+    hub = LiveViewHub()
+    page = FakePage()
+    viewer = hub.subscribe("run-1")
+    await hub.attach("run-1", page)
+    hub.set_cursor("run-1", {"x": 0.5, "y": 0.5, "phase": "acting", "action": "click"})
+    hub.set_cursor("run-1", None)
+
+    await page.cdp.emit_frame(data="FRAME-1")
+    frames = [message for message in _drain(viewer) if message["type"] == "frame"]
+    assert "cursor" not in frames[-1]
+
+
+async def test_detach_forgets_the_cursor():
+    hub = LiveViewHub()
+    first, second = FakePage(), FakePage()
+    await hub.attach("run-1", first)
+    hub.set_cursor("run-1", {"x": 0.42, "y": 0.31, "phase": "aiming", "action": "click"})
+    await hub.detach("run-1", first)
+
+    viewer = hub.subscribe("run-1")
+    await hub.attach("run-1", second)
+    await second.cdp.emit_frame(data="FRAME-1")
+    frames = [message for message in _drain(viewer) if message["type"] == "frame"]
+    assert "cursor" not in frames[-1]
+
+
+async def test_finish_forgets_the_cursor():
+    hub = LiveViewHub()
+    page = FakePage()
+    await hub.attach("run-1", page)
+    hub.set_cursor("run-1", {"x": 0.42, "y": 0.31, "phase": "aiming", "action": "click"})
+
+    await hub.finish("run-1")
+    assert "run-1" not in hub.cursors
+
+
+async def test_set_cursor_without_a_run_id_is_ignored():
+    hub = LiveViewHub()
+    hub.set_cursor(None, {"x": 0.42, "y": 0.31, "phase": "aiming", "action": "click"})
+    assert hub.cursors == {}
 
 
 async def test_a_run_without_an_id_is_never_attached():
