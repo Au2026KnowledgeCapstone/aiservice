@@ -32,6 +32,17 @@ function candidateNodes(){
 }
 const squash=s=>(s||'').replace(/\s+/g,' ').trim();
 const text=el=>el?squash(el.innerText||el.textContent):'';
+// ARIA computes a name from contents using the alt text of descendant images,
+// which innerText and textContent both drop. Without this an icon control
+// written as <a><img alt="Search"></a>, a logo link, or a carousel slide
+// wrapping one banner reads as unnamed and gets reported as untestable, even
+// though a screen reader announces it perfectly well. Only consulted when
+// there is no text at all. An empty alt is the author marking the image
+// decorative, so filter(Boolean) is what honours that; aria-hidden images are
+// excluded for the same reason. Bounded because a name is sliced to 300 chars
+// downstream and a gallery would otherwise build a huge string to throw away.
+const imageText=el=>squash(Array.from(el.querySelectorAll('img[alt]:not([aria-hidden="true"]),[role="img"][aria-label]:not([aria-hidden="true"])')).slice(0,5).map(node=>node.getAttribute('alt')||node.getAttribute('aria-label')).filter(Boolean).join(' '));
+const contentName=el=>el?(text(el)||imageText(el)):'';
 const visible=el=>!!el&&el.isConnected&&el.getClientRects().length>0&&getComputedStyle(el).visibility!=='hidden'&&getComputedStyle(el).display!=='none'&&getComputedStyle(el).opacity!=='0'&&!el.closest('[hidden],[inert],[aria-hidden="true"]');
 const refs=(el,key)=>squash((el.getAttribute(key)||'').split(/\s+/).map(id=>text(document.getElementById(id))).join(' '));
 const label=el=>squash(Array.from(el.labels||[]).map(node=>{const copy=node.cloneNode(true);copy.querySelectorAll('input,button,select,textarea').forEach(n=>n.remove());return text(copy)}).join(' '));
@@ -60,7 +71,7 @@ function inspect(el){
  const tag=el.tagName.toLowerCase(),type=(el.getAttribute('type')||'text').toLowerCase(),auto=(el.getAttribute('autocomplete')||'').toLowerCase();
  if(tag==='input'&&(['hidden','password','email'].includes(type)||['username','current-password','new-password','email','one-time-code'].includes(auto)))return null;
  const custom=customClick(el);
- const labelled=label(el),name=named(el)||labelled||el.getAttribute('placeholder')||el.getAttribute('title')||(custom?(text(el.querySelector('h1,h2,h3,h4,h5,h6'))||text(el)):'')||(['button','a'].includes(tag)||el.getAttribute('role')==='button'?text(el):'');
+ const labelled=label(el),name=named(el)||labelled||el.getAttribute('placeholder')||el.getAttribute('title')||(custom?(text(el.querySelector('h1,h2,h3,h4,h5,h6'))||contentName(el)):'')||(['button','a'].includes(tag)||el.getAttribute('role')==='button'?contentName(el):'');
  if(tag==='input'&&/^(password|email|e-mail|username|user name|one.time.code)$/i.test(squash(name)))return null;
  const role=(el.getAttribute('role')||({button:'button',a:'link',select:el.multiple?'listbox':'combobox',textarea:'textbox',input:({checkbox:'checkbox',radio:'radio',search:'searchbox',range:'slider',number:'spinbutton',submit:'button',button:'button'}[type]||'textbox')}[tag])||(custom?'button':el.isContentEditable?'textbox':'')).split(' ')[0];
  const test=el.getAttribute('data-testid')||el.getAttribute('data-test-id')||el.getAttribute('data-test');

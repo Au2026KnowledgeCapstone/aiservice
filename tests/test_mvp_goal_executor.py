@@ -345,13 +345,28 @@ async def test_checkpoint_tolerates_motion_but_not_broken_or_shifted_pages(fast_
 
 
 class RecordingHub:
-    """Stands in for LiveViewHub; only set_cursor reaches it from the executor."""
+    """Stands in for LiveViewHub; set_cursor and rest_cursor reach it.
+
+    rest_cursor has to mirror the real hub rather than just record a call: the
+    executor's `_rest_cursor` swallows every exception so a viewer aid can
+    never fail a run, which means a hub missing the method looks exactly like
+    a step that published nothing.
+    """
 
     def __init__(self, sequence):
         self.sequence = sequence
+        self.cursor = None
 
     def set_cursor(self, run_id, cursor):
+        self.cursor = cursor
         self.sequence.append(("cursor", cursor and cursor["phase"], cursor))
+
+    def rest_cursor(self, run_id):
+        # Keeps the last measured position and only drops the phase, so there
+        # is nothing to rest when nothing was ever measured.
+        if self.cursor:
+            self.cursor = {**self.cursor, "phase": "idle"}
+            self.sequence.append(("cursor", "idle", self.cursor))
 
     async def attach(self, run_id, page):
         pass  # No screencast: this fixture is about the cursor, not the frames.
@@ -387,7 +402,7 @@ async def test_the_cursor_is_published_before_the_click_not_after(fixture_url):
 
     phases = [name for kind, name, _ in sequence if kind == "cursor"]
     assert [kind for kind, _, _ in sequence] == ["cursor", "click", "cursor", "cursor"], sequence
-    assert phases == ["aiming", "acting", None], sequence
+    assert phases == ["aiming", "acting", "idle"], sequence
     # Measured, not guessed: a real bounding_box normalized against the viewport.
     aiming = next(cursor for kind, name, cursor in sequence if name == "aiming")
     assert 0.0 < aiming["x"] < 1.0 and 0.0 < aiming["y"] < 1.0, aiming
@@ -413,7 +428,9 @@ async def test_a_cursor_failure_does_not_fail_the_step(fixture_url):
 
     sequence, result = await _run_with_a_recording_hub(fixture_url, break_the_measurement)
     assert result.outcome == "PASS", (result.classification, result.observed_behavior)
-    assert [name for kind, name, _ in sequence if kind == "cursor"] == [None], sequence
+    # Nothing was measured, so nothing is published and the end-of-step rest
+    # has no position to keep. The click still happened and the step still passed.
+    assert [name for kind, name, _ in sequence if kind == "cursor"] == [], sequence
     assert ("click", None, None) in sequence
 
 
