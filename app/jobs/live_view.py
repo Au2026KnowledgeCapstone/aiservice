@@ -4,6 +4,15 @@ import logging
 
 logger = logging.getLogger(__name__)
 
+# Where the pointer waits before the first action, normalized against the
+# viewport: centred vertically and a little right of centre, so it reads as
+# parked rather than crowding an edge or sitting on top of the page's own
+# centred content. Unlike every per-step position this one is chosen rather
+# than measured -- the page's virtual mouse is really at the origin until a
+# step moves it, but a pointer tucked in the corner was not visible enough to
+# be worth the literalism. `idle` is what marks it as a rest, not a target.
+RESTING_CURSOR = {"x": 0.55, "y": 0.5, "phase": "idle", "action": "none"}
+
 
 class LiveViewHub:
     def __init__(self):
@@ -15,6 +24,19 @@ class LiveViewHub:
         """Latest measured cursor for a run. Published with the next frame."""
         if run_id:
             self.cursors[run_id] = cursor
+
+    def rest_cursor(self, run_id: str | None) -> None:
+        """Mark the pointer idle without moving or removing it.
+
+        A real pointer does not vanish between actions, and clearing it left
+        the overlay blank for most of a step — planning round-trips are far
+        longer than the action itself. The position stays the last one actually
+        measured, which is where the pointer genuinely is; only the phase
+        changes, so nothing here invents a location.
+        """
+        cursor = self.cursors.get(run_id) if run_id else None
+        if cursor:
+            self.cursors[run_id] = {**cursor, "phase": "idle"}
 
     def subscribe(self, run_id: str) -> asyncio.Queue[dict]:
         queue: asyncio.Queue[dict] = asyncio.Queue(maxsize=2)
@@ -52,6 +74,14 @@ class LiveViewHub:
         if previous:
             await self.detach(run_id, previous[0])
         cdp = await page.context.new_cdp_session(page)
+        # Seeded so every frame carries a cursor and the overlay is never blank.
+        # Until a step acts, nothing had measured a position, so a run showed no
+        # pointer at all from its first frame until its first click/fill/select/
+        # check/press -- which is most of the opening of a run, and reads as a
+        # broken view rather than a waiting one. Seeded per attach because
+        # detach drops the cursor with the page it was measured against.
+        if self.cursors.get(run_id) is None:
+            self.cursors[run_id] = dict(RESTING_CURSOR)
 
         async def frame(event):
             try:

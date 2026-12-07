@@ -4,7 +4,7 @@ redacted before it leaves, and never able to fail the run it decorates.
 No browser and no network. Ordering against a real click is asserted in
 tests/test_mvp_goal_executor.py, which needs a real page to click.
 """
-from engines.mvp.goal_executor import _clear_cursor, _publish_cursor
+from engines.mvp.goal_executor import _publish_cursor, _rest_cursor
 from engines.mvp.goals import GoalStep
 from engines.mvp.redaction import Redactor
 
@@ -12,9 +12,13 @@ from engines.mvp.redaction import Redactor
 class FakeHub:
     def __init__(self):
         self.cursors = []
+        self.rested = []
 
     def set_cursor(self, run_id, cursor):
         self.cursors.append((run_id, cursor))
+
+    def rest_cursor(self, run_id):
+        self.rested.append(run_id)
 
 
 class FakeTarget:
@@ -113,10 +117,14 @@ async def test_a_run_without_a_live_view_hub_publishes_nothing():
 
     # Nothing to assert but that neither call raises: most runs have no viewer.
     await _publish_cursor(session, target, step(), "aiming")
-    _clear_cursor(session)
+    _rest_cursor(session)
 
 
-async def test_clearing_publishes_an_explicit_absence():
+async def test_ending_a_step_rests_the_pointer_instead_of_removing_it():
+    """A pointer that vanishes between steps reads as a broken view. The
+    position stays the last one measured; only the phase changes."""
     hub = FakeHub()
-    _clear_cursor(FakeSession(hub))
-    assert hub.cursors == [("run-1", None)]
+    _rest_cursor(FakeSession(hub))
+    assert hub.rested == ["run-1"]
+    # Crucially, resting must not publish an absence.
+    assert hub.cursors == []

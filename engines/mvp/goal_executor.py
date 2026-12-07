@@ -75,12 +75,19 @@ async def _publish_cursor(session, target, step, phase):
         pass  # A viewer aid must never fail a validation run.
 
 
-def _clear_cursor(session):
+def _rest_cursor(session):
+    """End of a step: leave the pointer where it was, marked idle.
+
+    Clearing it here made the overlay blank for most of the run — the planning
+    round-trip between steps is much longer than the action itself, so the
+    pointer flickered in and vanished. The hub keeps the last measured
+    position; only the phase changes.
+    """
     hub = getattr(session, "live_views", None)
     if hub is None:
         return
     try:
-        hub.set_cursor(session.run_id, None)
+        hub.rest_cursor(session.run_id)
     except Exception:
         pass
 
@@ -524,7 +531,7 @@ async def execute_goal(session, page, plan, requirement, provider, sink, on_prog
                     event["failure_video_offset_seconds"] = offset()
                     raise
                 finally:
-                    _clear_cursor(session)
+                    _rest_cursor(session)
                     await progress()
             await objective_checks(None)
             for check in checks:
