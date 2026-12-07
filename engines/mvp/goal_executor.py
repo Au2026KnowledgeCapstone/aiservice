@@ -39,6 +39,58 @@ from engines.mvp.tracing import trace_step
 
 logger = logging.getLogger("aiservice.mvp")
 
+CURSOR_ACTIONS = {"click", "fill", "select", "check", "press"}
+
+
+async def _publish_cursor(session, target, step, phase):
+    """Normalized centre of the control about to be acted on. Best-effort.
+
+    Normalized at the source because the screencast is scaled to fit 1440x1000
+    and the canvas is CSS-scaled again, so only fractions survive both; and
+    because no viewport or scroll geometry then has to reach a viewer.
+    """
+    hub = getattr(session, "live_views", None)
+    if hub is None:
+        return
+    try:
+        # click() scrolls the element into view itself; measuring without this
+        # returns the pre-scroll box and the dot lands in the wrong place.
+        await target.scroll_into_view_if_needed(timeout=2000)
+        # Main-frame relative: a cross-frame control would need its frame's own
+        # offset added. No engine path selects one today.
+        box = await target.bounding_box()
+        width = session.viewport["width"]
+        height = session.viewport["height"]
+        if not box or not width or not height:
+            return
+        hub.set_cursor(session.run_id, {
+            "x": (box["x"] + box["width"] / 2) / width,
+            "y": (box["y"] + box["height"] / 2) / height,
+            "phase": phase,
+            "action": step.action,
+            # target_description is not redacted anywhere upstream.
+            "label": session.redactor.text(step.target_description or step.intent, 80),
+        })
+    except Exception:
+        pass  # A viewer aid must never fail a validation run.
+
+
+def _rest_cursor(session):
+    """End of a step: leave the pointer where it was, marked idle.
+
+    Clearing it here made the overlay blank for most of the run — the planning
+    round-trip between steps is much longer than the action itself, so the
+    pointer flickered in and vanished. The hub keeps the last measured
+    position; only the phase changes.
+    """
+    hub = getattr(session, "live_views", None)
+    if hub is None:
+        return
+    try:
+        hub.rest_cursor(session.run_id)
+    except Exception:
+        pass
+
 
 async def execute_goal(session, page, plan, requirement, provider, sink, on_progress=None):
     result = Execution()
@@ -367,6 +419,12 @@ async def execute_goal(session, page, plan, requirement, provider, sink, on_prog
                     completion_step = step
                     if step.action in {"navigate", "click", "fill", "select", "check", "press", "wait"} and not await session.await_consistent(page, observation):
                         raise EngineError("The page changed after the before-action screenshot; no action was taken.")
+                    # After the gate, because scrolling before it changes
+                    # visual_hash and would spuriously record ongoing_motion;
+                    # before the transition baseline, so our own scroll is not
+                    # mistaken for the action's effect.
+                    if step.action in CURSOR_ACTIONS and target is not None:
+                        await _publish_cursor(session, target, step, "aiming")
                     if change_kind(step) != "none":
                         transition_before = await page_state(page)
                         completion_step = transition_step(step, transition_before)
@@ -414,6 +472,8 @@ async def execute_goal(session, page, plan, requirement, provider, sink, on_prog
                     elif step.action not in {"observe", "screenshot"}:
                         raise PolicyDenied("Unsupported action")
                     event["status"] = "passed"
+                    if step.action in CURSOR_ACTIONS and target is not None:
+                        await _publish_cursor(session, target, step, "acting")
                     stage = "page_readiness"
                     if transition_before is not None:
                         stage = "state_transition"
@@ -471,6 +531,7 @@ async def execute_goal(session, page, plan, requirement, provider, sink, on_prog
                     event["failure_video_offset_seconds"] = offset()
                     raise
                 finally:
+                    _rest_cursor(session)
                     await progress()
             await objective_checks(None)
             for check in checks:
